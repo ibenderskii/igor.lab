@@ -100,11 +100,15 @@ class NumbaKernelTests(unittest.TestCase):
             self.assertEqual((a, sa), (b, sb), f"N={N}")
 
     def test_tight_grid(self):
-        # N = 7 -> 2N + 2 = 16 = LB exactly: the smallest grid the aliasing bound allows
-        self.assertEqual(1 << K._grid_bits(7), 16)
-        for T in (280.0, 360.0):
-            a, sa, b, sb = _pair("hs", MODELS["hs"], 7, T, 0.0, 5000, seed=3)
-            self.assertEqual((a, sa), (b, sb))
+        # N + 2 = LB exactly: the smallest grid the aliasing bound allows
+        # (isaw_kernels module docstring).  Long-chain cases: test_kernel_grid_long_chains.py
+        for N in (6, 14, 30):
+            self.assertEqual(1 << K._grid_bits(N), N + 2)
+            self.assertEqual(1 << K._grid_bits(N + 1), 2 * (N + 2))
+            for model in ("hs", "local_coordination_saturation"):
+                for T, kb in ((280.0, 0.0), (360.0, 0.6)):
+                    a, sa, b, sb = _pair(model, MODELS[model], N, T, kb, 5000, seed=3)
+                    self.assertEqual((a, sa), (b, sb), f"{model} N={N} T={T} kappa={kb}")
 
     def test_selfcheck_and_resolution(self):
         info = K.selfcheck(R, "hs", MODELS["hs"], 320.0, 80.0, 0.0, 20, [280.0, 320.0, 360.0],

@@ -489,6 +489,7 @@ def main() -> int:
         ap.error("--local-term must be fit, none, or fixed:LAM,V")
     prob = PairstatProblem(a.tables, a.target, a.model, mode, fixed, a.rg_scale, a.rg_weight,
                            not a.no_fit_rg, a.Tref, a.Tscale, a.T0)
+    mode = prob.local_mode  # tables without local pairs (e.g. yagasaki_step) force "none"
     prob.use_data_start = not a.no_data_start
     if a.train_temps:
         want = [float(x) for x in a.train_temps.split(",")]

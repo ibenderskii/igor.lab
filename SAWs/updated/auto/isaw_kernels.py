@@ -29,10 +29,23 @@ code; the arithmetic is unchanged.  How bit-identity is kept:
 * Contacts and degrees are updated incrementally (exact integers), instead of
   being recounted over the whole chain after every move.
 
-Occupancy uses a periodic hash grid of side LB = next power of two >= 2N + 2.
-Every lookup compares positions less than LB apart along each axis, so no two
-distinct sites alias.  The grid is a per-process scratch array; only the
-chain's own N cells are set and cleared per sweep.
+Occupancy uses a periodic hash grid of side LB = next power of two >= N + 2.
+Two sites alias only if they differ by a multiple of LB along every axis, so a
+lookup is exact when every occupied site lies less than LB from it along each
+axis.  Along any axis two beads of an N-bead SAW are at most N - 1 apart, and
+every position the sweep looks up is within N + 1 of every bead:
+  * a pivot candidate (rotated tail bead j about bead i) is within N - 1 of
+    every head bead; its neighbours within N.  Old-tail beads may alias a
+    candidate but are ignored there (only indices <= i block or count), and
+    they cannot share a cell with a head bead;
+  * a crankshaft or end-move target is adjacent to a chain bead (within N of
+    every bead), and its neighbours are within N + 1;
+  * neighbours of current beads (degrees, removed contacts) are within N.
+An accepted pivot clears all old-tail cells before writing the new tail, and
+the accepted chain is again a SAW, so its cells are distinct.  Hence N + 2
+suffices (it was 2N + 2, which needs 8x the memory: 4 GiB per process from
+N = 256 and 32 GiB from N = 512).  The grid is a per-process int32 scratch
+array; only the chain's own N cells are set and cleared per sweep.
 
 Without numba importing, ``NUMBA_AVAILABLE`` is False and callers fall back to
 the Python kernel.  Python >= 3.8; numba >= 0.53.
@@ -497,8 +510,9 @@ _CONSTS: Dict[str, np.ndarray] = {}
 
 
 def _grid_bits(n_beads: int) -> int:
+    """log2 of the grid side LB: the smallest power of two >= N + 2 (module docstring)."""
     lbits = 1
-    while (1 << lbits) < 2 * int(n_beads) + 2:
+    while (1 << lbits) < int(n_beads) + 2:
         lbits += 1
     return lbits
 

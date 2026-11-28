@@ -41,10 +41,11 @@ All three assumptions are wrong for these definitions. The mismatch over-compact
 | `fit_pairstat_contact_model.py` | Phase 4/5: fits with the legacy model contract; robustness suite |
 | `pairstat_transfer.py` | Phase 6: scores transfer runs (called by the transfer script) |
 | `implied_rg_scale.py` | Phase 7: recheck of the Rg length scale |
+| `analyze_long_chains.py` | long-chain predictions from target-free transfer runs: Rg, Ree, Var(m)/N peak T_c(N), Rg²/N crossings vs T_θ = h/(s−0.269) (hs), MD-equivalent contacts (both definitions), Kirkwood R_h |
 | `pairstat_common.py` | shared helpers |
 | `targets_yagasaki/` | Yagasaki 48/96-mer targets (script, manifest, README) |
 | `pairstat_jobs/` | Midway3 sbatch templates; **submit only after review** |
-| `tests/test_umbrella_bond_codes.py`, `tests/test_pairstat_legacy_equivalence.py`, `tests/test_pairstat_transfer_smoke.py`, `ISAW Project/test_isaw_pair_stats.py` | tests |
+| `tests/test_umbrella_bond_codes.py`, `tests/test_pairstat_legacy_equivalence.py`, `tests/test_pairstat_transfer_smoke.py`, `tests/test_pairstat_fit_no_local_term.py`, `tests/test_analyze_long_chains.py`, `tests/test_kernel_grid_long_chains.py`, `ISAW Project/test_isaw_pair_stats.py` | tests |
 
 ## Steps
 
@@ -84,6 +85,12 @@ All three assumptions are wrong for these definitions. The mismatch over-compact
        python implied_rg_scale.py --a-c A --ell L --s-loc S --dataset ian30:...:ian_switching:LAM ... --outdir scale_recheck
 
    Also refit with rg_scale free per N (`--rg-scale` scan) and report a_c and rg_scale as separate lengths.
+
+## Long chains (N = 200-1000)
+
+- The single-chain Numba grid is sized pow2 >= N + 2 (0.5 GiB per process up to N = 510, 4 GiB up to N = 1022). Pass `--kernel numba` so a failure is loud instead of a silent fall-back to the Python kernel (~130x slower).
+- `local_coordination_saturation` with Numba is limited to N <= 510 (its histogram cache key needs (N+1)^7 < 2^63).
+- Run `run_chain_length_transfer.py` without a target (`--nT 64 --Tmin 280 --Tmax 360 --save-configurations`), then `analyze_long_chains.py --run-dir ... --outdir ...`.
 
 ## Known limitations
 
