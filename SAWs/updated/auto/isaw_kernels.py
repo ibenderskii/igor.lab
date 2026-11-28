@@ -213,8 +213,11 @@ def _bend(px, py, pz, cx, cy, cz, nx, ny, nz):
 
 @njit(cache=True)
 def _coop_sum(hist, s_cache, key_base, q_sat):
+    # Key = hist[1..6] in base N + 1.  hist[0] is left out: it is fixed by
+    # sum(hist) = N, and degree-0 beads contribute q = 0 to the sum anyway.
+    # (N + 1)^6 < 2^63 allows N <= LOCAL_MAX_N = 1447 (all 7 counts: N <= 510).
     key = 0
-    for k in range(6, -1, -1):
+    for k in range(6, 0, -1):
         key = key * key_base + hist[k]
     if key in s_cache:
         return s_cache[key]
@@ -505,6 +508,8 @@ def _sweep(chain, grid, lbits, mt, st, steps, kind, T, b, kappa, A0, q_sat, n_f,
 # ---------------------------------------------------------------------------
 
 _GRIDS: Dict[int, np.ndarray] = {}
+# Largest N for local_coordination_saturation: the cache key needs (N + 1)^6 < 2^63.
+LOCAL_MAX_N = max(n for n in range(1, 2000) if (n + 1) ** 6 < 2 ** 63)
 _S_CACHES: Dict[Tuple[float, int], Any] = {}
 _CONSTS: Dict[str, np.ndarray] = {}
 
@@ -526,7 +531,7 @@ def _scratch_grid(lbits: int) -> np.ndarray:
 
 
 def _s_cache(q_sat: float, n_beads: int):
-    """Per-(q_sat, N) cache of local_coordination_sum.  Keys encode a histogram in
+    """Per-(q_sat, N) cache of local_coordination_sum.  Keys encode hist[1..6] in
     base N + 1, so caches for different chain lengths must not be shared."""
     key = (float(q_sat), int(n_beads))
     c = _S_CACHES.get(key)
@@ -578,14 +583,14 @@ def mc_sweep_numba(R, replica, steps: int, model_name: str, params, Tref: float,
     chain = np.array(state.chain, dtype=np.int64).reshape(-1, 3)
     if chain.shape[0] != N:
         raise ValueError(f"chain has {chain.shape[0]} beads, expected {N}")
+    track = kind == 3
+    if track and N > LOCAL_MAX_N:
+        raise ValueError(f"numba kernel supports N <= {LOCAL_MAX_N} for {model_name}; got N={N}")
     lbits = _grid_bits(N)
     grid = _scratch_grid(lbits)
     _check_move_tables(R)
     deg = np.zeros(N, dtype=np.int64)
     hist = np.zeros(7, dtype=np.int64)
-    track = kind == 3
-    if track and (N + 1) ** 7 >= 2 ** 63:
-        raise ValueError(f"numba kernel supports N <= 501 for {model_name}; got N={N}")
     if configuration_dependent:
         if state.coordination_hist is None:
             raise RuntimeError("configuration-dependent ChainState is missing coordination_hist")

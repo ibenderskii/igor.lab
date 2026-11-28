@@ -89,7 +89,7 @@ All three assumptions are wrong for these definitions. The mismatch over-compact
 ## Long chains (N = 200-1000)
 
 - The single-chain Numba grid is sized pow2 >= N + 2 (0.5 GiB per process up to N = 510, 4 GiB up to N = 1022). Pass `--kernel numba` so a failure is loud instead of a silent fall-back to the Python kernel (~130x slower).
-- `local_coordination_saturation` with Numba is limited to N <= 510 (its histogram cache key needs (N+1)^7 < 2^63).
+- `local_coordination_saturation` with Numba runs up to N = 1447 (`isaw_kernels.LOCAL_MAX_N`; its cache key, hist[1..6] in base N+1, needs (N+1)^6 < 2^63). Larger N is refused.
 - Run `run_chain_length_transfer.py` without a target (`--nT 64 --Tmin 280 --Tmax 360 --save-configurations`), then `analyze_long_chains.py --run-dir ... --outdir ...`.
 
 ## Known limitations
