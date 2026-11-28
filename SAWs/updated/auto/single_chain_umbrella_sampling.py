@@ -382,8 +382,14 @@ def advance_walker(
     m_min: int,
     m_max: int,
     pull_move_weight: float,
+    record_bond_codes: bool = False,
 ) -> Dict[str, Any]:
-    """Advance one walker between exchange attempts; safe for worker processes."""
+    """Advance one walker between exchange attempts; safe for worker processes.
+
+    ``record_bond_codes`` additionally stores each sampled configuration as
+    N-1 uint8 bond codes (see :func:`encode_bond_codes`).  Encoding draws no
+    random numbers, so the Markov chain and every other output are unchanged.
+    """
     walker_id = int(state["walker_id"])
     chain = [tuple(map(int, site)) for site in state["chain"]]
     occupied = set(chain)
@@ -401,6 +407,7 @@ def advance_walker(
     bends: List[int] = []
     coordination: List[np.ndarray] = []
     sample_steps: List[int] = []
+    bond_codes: List[np.ndarray] = []
 
     for local_step in range(1, block_steps + 1):
         step = steps_done + local_step
@@ -430,10 +437,12 @@ def advance_walker(
             bends.append(count_bends(chain))
             coordination.append(histogram)
             sample_steps.append(step)
+            if record_bond_codes:
+                bond_codes.append(encode_bond_codes(chain))
 
     if contact_count(chain, occupied) != contact:
         raise RuntimeError(f"walker {walker_id} contact drift after block")
-    return {
+    result = {
         "walker_id": walker_id,
         "seed": int(state["seed"]),
         "chain": chain,
@@ -452,6 +461,39 @@ def advance_walker(
         "sample_windows": np.full(len(contacts), window_index, dtype=np.int64),
         "sample_walkers": np.full(len(contacts), walker_id, dtype=np.int64),
     }
+    if record_bond_codes:
+        result[BOND_CODE_KEY] = np.asarray(bond_codes, dtype=np.uint8).reshape(
+            (-1, len(chain) - 1)
+        )
+    return result
+
+
+# Optional per-sample configuration record (pairstat observable pipeline).
+# Code k of a sample is the index of the unit vector chain[k+1] - chain[k] in
+# BOND_VECTORS; this is the same encoding as isaw_pair_stats.encode_bonds, and
+# coordinates are recovered (bead 0 at the origin) by a cumulative sum.
+BOND_CODE_KEY = "bond_code_samples"
+BOND_VECTORS = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+_BOND_INDEX = {vector: index for index, vector in enumerate(BOND_VECTORS)}
+BOND_CODE_DEFINITION = (
+    "uint8 code k = index of chain[k+1]-chain[k] in "
+    "((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)); "
+    "identical to isaw_pair_stats.encode_bonds"
+)
+SAMPLE_TABLE_SCHEMA = "umbrella_sample_table_v1"
+
+
+def encode_bond_codes(chain: Sequence[Vec]) -> np.ndarray:
+    """N-1 uint8 bond codes of one lattice chain (raises on a non-unit bond)."""
+    codes = np.empty(len(chain) - 1, dtype=np.uint8)
+    for k in range(len(chain) - 1):
+        a, b = chain[k], chain[k + 1]
+        step = (int(b[0]) - int(a[0]), int(b[1]) - int(a[1]), int(b[2]) - int(a[2]))
+        index = _BOND_INDEX.get(step)
+        if index is None:
+            raise RuntimeError(f"bond {k} is not a unit lattice vector: {step}")
+        codes[k] = index
+    return codes
 
 
 SAMPLE_KEYS = (
@@ -465,8 +507,9 @@ SAMPLE_KEYS = (
 )
 
 
-def empty_sample_store() -> Dict[str, List[np.ndarray]]:
-    return {key: [] for key in SAMPLE_KEYS}
+def empty_sample_store(with_bond_codes: bool = False) -> Dict[str, List[np.ndarray]]:
+    keys = SAMPLE_KEYS + ((BOND_CODE_KEY,) if with_bond_codes else ())
+    return {key: [] for key in keys}
 
 
 def append_samples(
@@ -482,10 +525,12 @@ def append_samples(
     slip representable; appending the block as a unit does not.
     """
     block: Dict[str, np.ndarray] = {}
-    for key in SAMPLE_KEYS:
+    for key in store:
         values = np.asarray(result[key])
         if key == "coordination_histogram_samples":
             values = values.astype(COORDINATION_DTYPE, copy=False).reshape((-1, 7))
+        elif key == BOND_CODE_KEY:
+            values = values.astype(np.uint8, copy=False)
         block[key] = values
     rows = {key: values.shape[0] for key, values in block.items()}
     if len(set(rows.values())) != 1:
@@ -496,7 +541,7 @@ def append_samples(
         )
     if next(iter(rows.values())) == 0:
         return
-    for key in SAMPLE_KEYS:
+    for key in store:
         store[key].append(block[key])
 
 
@@ -506,12 +551,14 @@ def concatenate_samples(store: Dict[str, List[np.ndarray]]) -> Dict[str, np.ndar
         "contact_samples", "bend_samples", "sample_steps",
         "sample_windows", "sample_walkers",
     }
-    for key in SAMPLE_KEYS:
+    for key in store:
         chunks = store[key]
         if chunks:
             out[key] = np.concatenate(chunks, axis=0)
         elif key == "coordination_histogram_samples":
             out[key] = np.empty((0, 7), dtype=COORDINATION_DTYPE)
+        elif key == BOND_CODE_KEY:
+            out[key] = np.empty((0, 0), dtype=np.uint8)
         elif key in integer_keys:
             out[key] = np.array([], dtype=np.int64)
         else:
@@ -539,7 +586,7 @@ def compact_sample_store(
     from its own window, walker and step labels.
     """
     packed = concatenate_samples(store)
-    for key in SAMPLE_KEYS:
+    for key in list(store):
         store[key] = [packed[key]] if packed[key].shape[0] else []
     return packed
 
@@ -777,14 +824,35 @@ def load_checkpoint(
                 }
             )
 
-        sample_store = empty_sample_store()
+        record_bond_codes = bool(getattr(args, "save_bond_codes", False))
+        has_bond_codes = BOND_CODE_KEY in saved.files
+        n_saved = int(np.asarray(saved["contact_samples"]).shape[0])
+        if record_bond_codes and not has_bond_codes and n_saved > 0:
+            raise ValueError(
+                "checkpoint holds samples recorded without bond codes; --save_bond_codes "
+                "cannot be switched on mid-run (earlier samples would have no "
+                "configuration). Resume without --save_bond_codes or start a new run."
+            )
+        if has_bond_codes and not record_bond_codes:
+            raise ValueError(
+                "checkpoint holds bond codes; resume with --save_bond_codes so the "
+                "per-sample configuration record stays complete"
+            )
+        sample_store = empty_sample_store(with_bond_codes=record_bond_codes)
         sample_sizes: List[int] = []
-        for key in SAMPLE_KEYS:
+        for key in sample_store:
+            if key == BOND_CODE_KEY and not has_bond_codes:
+                sample_sizes.append(0)
+                continue
             values = np.asarray(saved[key]).copy()
             if key == "coordination_histogram_samples":
                 values = values.astype(COORDINATION_DTYPE).reshape((-1, 7))
             elif key == "rg_samples":
                 values = values.astype(np.float64)
+            elif key == BOND_CODE_KEY:
+                values = values.astype(np.uint8)
+                if values.shape[0] and values.shape[1:] != (args.N - 1,):
+                    raise ValueError("checkpoint bond codes have the wrong shape")
             else:
                 values = values.astype(np.int64)
             sample_sizes.append(values.shape[0])
@@ -978,7 +1046,9 @@ def run_replica_exchange(
     else:
         states, initialization = _initial_walkers(args, centers)
         window_by_walker = np.arange(n_windows, dtype=np.int64)
-        sample_store = empty_sample_store()
+        sample_store = empty_sample_store(
+            with_bond_codes=bool(getattr(args, "save_bond_codes", False))
+        )
         exchange_rng = random.Random(args.base_seed + 10_000_019)
         exchange_round = 0
         swap_attempts = np.zeros(n_windows - 1, dtype=np.int64)
@@ -1048,6 +1118,7 @@ def run_replica_exchange(
                         args.m_min,
                         args.m_max,
                         args.pull_move_weight,
+                        bool(getattr(args, "save_bond_codes", False)),
                     )
                     for walker in range(n_windows)
                 ]
@@ -1065,6 +1136,7 @@ def run_replica_exchange(
                         args.m_min,
                         args.m_max,
                         args.pull_move_weight,
+                        bool(getattr(args, "save_bond_codes", False)),
                     )
                     for walker in range(n_windows)
                 ]
@@ -1782,7 +1854,78 @@ def write_output(
             save["rg_samples"] = save["rg_samples_resampled"]
             save["bend_samples"] = save["bend_samples_resampled"]
     _atomic_savez(output_path, save)
+    if bool(getattr(args, "save_bond_codes", False)):
+        write_sample_table(args, output_path, simulation, analysis)
     return output_path
+
+
+def sample_table_path(output_path: Path) -> Path:
+    """Sidecar per-sample table written next to the athermal baseline."""
+    output_path = Path(output_path)
+    return output_path.with_name(output_path.stem + "_samples.npz")
+
+
+def write_sample_table(
+    args: argparse.Namespace,
+    output_path: Path,
+    simulation: Dict[str, Any],
+    analysis: Dict[str, Any],
+) -> Path:
+    """Write the per-sample table consumed by build_pairstat_baseline.py.
+
+    Every row is one retained (umbrella-biased) sample.  ``importance_weights``
+    are the normalized athermal WHAM weights the main output was built from, so
+    ``sum_i w_i [m_i = m]`` reproduces ``c_prob``.  The biased samples are named
+    ``table_*`` rather than ``*_samples`` so they can never be mistaken for the
+    unbiased arrays (see the module docstring).
+    """
+    import hashlib
+
+    samples = simulation["samples"]
+    if BOND_CODE_KEY not in samples:
+        raise RuntimeError("--save_bond_codes was set but no bond codes were recorded")
+    contacts = np.asarray(samples["contact_samples"], dtype=np.int64)
+    codes = np.asarray(samples[BOND_CODE_KEY], dtype=np.uint8)
+    if codes.shape != (contacts.size, args.N - 1):
+        raise RuntimeError(
+            f"bond codes have shape {codes.shape}, expected {(contacts.size, args.N - 1)}"
+        )
+    weights = np.asarray(analysis["weights"], dtype=np.float64)
+    built = analysis["built"]
+    check = np.bincount(contacts - args.m_min, weights=weights,
+                        minlength=built["c_prob"].size)[:built["c_prob"].size]
+    if np.max(np.abs(check - built["c_prob"])) > 1e-11:
+        raise RuntimeError("sample-table weights do not reproduce c_prob")
+    digest = hashlib.sha256(Path(output_path).read_bytes()).hexdigest()
+    table = {
+        "schema": np.array(SAMPLE_TABLE_SCHEMA),
+        "N": np.array(args.N, dtype=np.int64),
+        "m_min": np.array(args.m_min, dtype=np.int64),
+        "table_contacts": contacts.astype(np.int32),
+        "table_rg_lattice": np.asarray(samples["rg_samples"], dtype=np.float64),
+        "table_bends": np.asarray(samples["bend_samples"], dtype=np.int32),
+        "table_coordination_histograms": np.asarray(
+            samples["coordination_histogram_samples"], dtype=np.uint8
+        ),
+        "table_windows": np.asarray(samples["sample_windows"], dtype=np.int32),
+        "table_walkers": np.asarray(samples["sample_walkers"], dtype=np.int32),
+        "table_steps": np.asarray(samples["sample_steps"], dtype=np.int64),
+        "table_bond_codes": codes,
+        "importance_weights": weights,
+        "wham_log_sample_weight_by_contact": np.asarray(
+            analysis["wham"]["log_sample_weight_by_contact"], dtype=np.float64
+        ),
+        "c_edges": np.asarray(built["c_edges"], dtype=np.float64),
+        "rg_edges": np.asarray(built["rg_edges"], dtype=np.float64),
+        "bond_code_definition": np.array(BOND_CODE_DEFINITION),
+        "baseline_output": np.array(Path(output_path).name),
+        "baseline_output_sha256": np.array(digest),
+        "kappa_bend": np.array(0.0, dtype=np.float64),
+    }
+    path = sample_table_path(output_path)
+    _atomic_savez(path, table)
+    print(f"Per-sample table written: {path} ({contacts.size} samples)", flush=True)
+    return path
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -1924,6 +2067,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--no_save_raw_samples", dest="save_raw_samples", action="store_false"
+    )
+    parser.add_argument(
+        "--save_bond_codes", dest="save_bond_codes", action="store_true", default=False,
+        help=(
+            "also record every retained sample as N-1 uint8 bond codes and write a "
+            "per-sample table <output stem>_samples.npz (contacts, Rg, bends, "
+            "coordination, window/walker/step labels, WHAM weights, bond codes) for "
+            "the pairstat observable pipeline (build_pairstat_baseline.py). Opt-in: "
+            "the main output is unchanged either way, and a checkpoint written with "
+            "or without bond codes must be resumed with the same setting"
+        ),
     )
     parser.add_argument(
         "--legacy_sample_aliases", action="store_true",

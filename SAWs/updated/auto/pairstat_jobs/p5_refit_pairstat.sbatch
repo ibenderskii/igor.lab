@@ -1,0 +1,29 @@
+#!/bin/bash
+#SBATCH --job-name=refit_pairstat
+#SBATCH --output=refit_pairstat_%A_%a.out
+#SBATCH --error=refit_pairstat_%A_%a.err
+#SBATCH --partition=caslake
+#SBATCH --account=pi-tokmakoff
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=32G
+#SBATCH --time=24:00:00
+#
+# TEMPLATE -- Phase 5: one (N, model) per array task.
+#   sbatch --array=0-20 --export=ALL,KERNEL=ian_switching_ac0.5300_l0.0800_s6 p5_refit_pairstat.sbatch
+# Legacy warm starts are taken from LEGACY_FITS/N${N}/<model>/fit_summary.json when present.
+set -euo pipefail
+cd "$SLURM_SUBMIT_DIR"
+source /scratch/midway3/ibenderskii/midway3_common.sh
+export PYTHONUNBUFFERED=1
+: "${KERNEL:?set KERNEL to the tables name, e.g. ian_switching_ac0.5300_l0.0800_s6}"
+LEGACY_FITS=${LEGACY_FITS:-"mw3_umbrella_runs/legacy_fits"}
+NS=(30 44 60)
+MODELS=(hs hs_quadratic poly2 poly3 heat_capacity saturating_cooperative_contact local_coordination_saturation)
+i=${SLURM_ARRAY_TASK_ID:?array job}
+N=${NS[$(( i / ${#MODELS[@]} ))]}; MODEL=${MODELS[$(( i % ${#MODELS[@]} ))]}
+INIT=(); [[ -f "$LEGACY_FITS/N${N}/${MODEL}/fit_summary.json" ]] && INIT=(--init-from-fit-summary "$LEGACY_FITS/N${N}/${MODEL}/fit_summary.json")
+python fit_pairstat_contact_model.py --target "remd_distributions_${N}mer.npz" \
+    --tables "pairstat/N${N}_${KERNEL}_tables.npz" --model "$MODEL" --local-term fit \
+    --n-restarts 8 "${INIT[@]}" --bootstrap 200 --workers "$SLURM_CPUS_PER_TASK" --splits \
+    --rg-weight-scan 0,0.1,0.25,0.5,1,2,4 --hessian --outdir "refit_pairstat/${KERNEL}/N${N}/${MODEL}"

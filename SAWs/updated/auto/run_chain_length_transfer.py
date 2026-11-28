@@ -24,6 +24,21 @@ Evaluate N=44 using parameterizations fitted at N=30, 44, and 60:
 reference curves.  Target contacts are shifted by ``N - 1`` by default, which
 matches the fitting convention; use ``--target-contact-offset`` to override it.
 
+MD-consistent contact observable (``--target-observable pairstat``)
+------------------------------------------------------------------
+The legacy comparison above maps the MD count onto the lattice contact count by
+an offset.  With ``--target-observable pairstat`` the runs also save their
+post-burn-in configurations (``--save-configurations`` is implied) and the
+target is scored with the lattice-equivalent observable of the target dataset's
+own definition (``--target-definition ian_switching|yagasaki_step``); see
+``pairstat_transfer.py``.  Kernel geometry (a_c, ell, s_loc) comes from the fit
+summaries' ``contact_observable`` block unless overridden, and the local-pair
+term (lam, v) is carried from the training fit, never refitted at the target N.
+In this mode the offset-based target metrics are not written (they would apply
+the N-1 offset silently) and ``--target-contact-offset`` is rejected; the
+pairwise fit-vs-fit outputs are unchanged.  Without the new flags the REMD
+commands, and therefore all run fingerprints, are exactly as before.
+
 Rg scaling
 ----------
 By default, each run uses the ``rg_scale`` stored in its fit summary.  Pass one
@@ -238,11 +253,13 @@ def _run_paths(outdir: Path, spec: FitSpec, seed: int) -> dict[str, Path]:
         "stderr": run_dir / "stderr.log",
         "command": run_dir / "command.txt",
         "inputs": run_dir / "run_inputs.json",
+        "configurations": Path(f"{prefix}_configurations.h5"),
     }
 
 
-def _is_complete(paths: dict[str, Path]) -> bool:
-    return all(paths[key].is_file() for key in ("results", "distributions", "summary"))
+def _is_complete(paths: dict[str, Path], need_configurations: bool = False) -> bool:
+    keys = ("results", "distributions", "summary") + (("configurations",) if need_configurations else ())
+    return all(paths[key].is_file() for key in keys)
 
 
 def _build_command(
@@ -287,6 +304,16 @@ def _build_command(
         command += ["--kernel", str(args.kernel)]
     if getattr(args, "rng_scheme", None) is not None:
         command += ["--rng-scheme", str(args.rng_scheme)]
+    if getattr(args, "save_configurations", False):
+        # Post-burn-in snapshots only; appended only when requested so the
+        # commands (and run fingerprints) of existing experiments are unchanged.
+        start = int(args.burnin_frac * args.n_cycles)
+        command += [
+            "--save-configurations",
+            "--snapshot-stride", str(int(args.snapshot_stride)),
+            "--snapshot-start-cycle", str(start),
+            "--overwrite-configurations",
+        ]
     return command
 
 
@@ -325,7 +352,8 @@ def _run_simulations(
                 continue
 
             paths["dir"].mkdir(parents=True, exist_ok=True)
-            if _is_complete(paths) and not args.force:
+            need_cfg = bool(getattr(args, "save_configurations", False))
+            if _is_complete(paths, need_cfg) and not args.force:
                 existing_inputs = None
                 if paths["inputs"].is_file():
                     with paths["inputs"].open(encoding="utf-8") as handle:
@@ -358,7 +386,7 @@ def _run_simulations(
                     )
             status["wall_time_seconds"] = time.perf_counter() - started
             status["returncode"] = completed.returncode
-            if completed.returncode == 0 and _is_complete(paths):
+            if completed.returncode == 0 and _is_complete(paths, need_cfg):
                 status["status"] = "completed"
             else:
                 status["status"] = "failed"
@@ -390,7 +418,7 @@ def _validate_existing_runs(
                 "command": _build_command(args, spec, seed, ladder_path, paths),
                 "fit_summary_sha256": _sha256(spec.path),
             }
-            if not _is_complete(paths):
+            if not _is_complete(paths, bool(getattr(args, "save_configurations", False))):
                 problems.append(f"{spec.label}, seed {seed}: incomplete outputs")
                 continue
             if not paths["inputs"].is_file():
@@ -964,6 +992,32 @@ def _build_parser() -> argparse.ArgumentParser:
              "--n-workers 1 reproduces an --n-workers >= 2 run on one core",
     )
     parser.add_argument(
+        "--save-configurations", action="store_true", dest="save_configurations",
+        help="also save post-burn-in configurations of every run (needed by the "
+             "pairstat observable; implied by --target-observable pairstat)",
+    )
+    parser.add_argument("--snapshot-stride", type=int, default=1, dest="snapshot_stride")
+    parser.add_argument(
+        "--target-observable", choices=["legacy_offset", "pairstat"], default="legacy_offset",
+        help="legacy_offset: compare lattice contacts with C_MD - offset (default); "
+             "pairstat: MD-consistent observable from saved configurations "
+             "(see pairstat_transfer.py)",
+    )
+    parser.add_argument(
+        "--target-definition", choices=["ian_switching", "yagasaki_step"], default=None,
+        help="MD contact definition of the target dataset (required for pairstat)",
+    )
+    parser.add_argument("--pairstat-kernel-ac", type=float, default=None,
+                        help="override the kernel a_c (nm) from the fit summaries")
+    parser.add_argument("--pairstat-kernel-ell", type=float, default=None,
+                        help="override the kernel ell (nm) from the fit summaries")
+    parser.add_argument("--pairstat-s-loc", type=int, default=None,
+                        help="override the kernel s_loc from the fit summaries")
+    parser.add_argument(
+        "--pairstat-local-term", default="from-fit",
+        help="from-fit (default; lam, v of the training fit) | none | fixed:LAM,V",
+    )
+    parser.add_argument(
         "--analyze-only",
         action="store_true",
         help="skip simulations and rebuild comparison outputs from existing runs",
@@ -1010,6 +1064,18 @@ def main() -> int:
         parser.error(f"Target NPZ not found: {args.target_npz}")
     if args.target_npz is None and args.target_contact_offset is not None:
         parser.error("--target-contact-offset requires --target-npz")
+    pairstat = args.target_observable == "pairstat"
+    if pairstat:
+        if args.target_npz is None:
+            parser.error("--target-observable pairstat requires --target-npz")
+        if args.target_definition is None:
+            parser.error("--target-observable pairstat requires --target-definition")
+        if args.target_contact_offset is not None:
+            parser.error("--target-contact-offset is meaningless with --target-observable pairstat "
+                         "(the pairstat observable has no offset)")
+        args.save_configurations = True
+    if args.snapshot_stride < 1:
+        parser.error("--snapshot-stride must be >= 1")
     args.outdir = (
         args.outdir.expanduser().resolve()
         if args.outdir is not None
@@ -1060,7 +1126,12 @@ def main() -> int:
         "seeds": seeds,
         "temperatures": temperatures,
         "target_npz": args.target_npz,
-        "target_contact_offset": contact_offset if args.target_npz is not None else None,
+        "target_contact_offset": (
+            contact_offset if (args.target_npz is not None and not pairstat) else None
+        ),
+        "target_observable": args.target_observable,
+        "target_definition": args.target_definition,
+        "save_configurations": bool(args.save_configurations),
         "remd_script": args.remd_script,
         "steps_per_swap": args.steps_per_swap,
         "n_cycles": args.n_cycles,
@@ -1097,7 +1168,7 @@ def main() -> int:
         _validate_existing_runs(args, specs, seeds, ladder_path)
 
     target = None
-    if args.target_npz is not None:
+    if args.target_npz is not None and not pairstat:
         target = _load_target(args.target_npz, contact_offset)
         if target["T"].shape != temperatures.shape or not np.allclose(
             target["T"], temperatures, rtol=0.0, atol=1e-9
@@ -1155,6 +1226,20 @@ def main() -> int:
             ),
         },
     }
+    if pairstat:
+        import pairstat_transfer
+
+        ok_specs = [
+            spec for spec in specs
+            if successful_runs is None
+            or all((spec.label, seed) in successful_runs for seed in seeds)
+        ]
+        report["pairstat"] = pairstat_transfer.analyze(
+            args.outdir, [spec.label for spec in ok_specs], [spec.summary for spec in ok_specs],
+            [spec.slug for spec in ok_specs], seeds, args.target_npz, args.target_definition, args.N,
+            args.pairstat_kernel_ac, args.pairstat_kernel_ell, args.pairstat_s_loc,
+            args.pairstat_local_term,
+        )
     _write_json(report_path, report)
 
     print(f"Completed transferability comparison at runtime N={args.N}")
