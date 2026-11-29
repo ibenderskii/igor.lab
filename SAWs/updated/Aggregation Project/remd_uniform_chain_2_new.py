@@ -1100,8 +1100,41 @@ def attempt_end_move(chain, occ) -> Tuple[bool, list, set, tuple]:
     return True, new_chain, new_occ, (end,)
 
 
+def attempt_reptation(chain, occ) -> Tuple[bool, list, set, None]:
+    """Slithering-snake (reptation) move, opt-in via ``reptation_fraction``.
+
+    Remove the bead at one end (chosen with probability 1/2) and regrow it at the
+    other end along one of the 6 lattice directions (probability 1/6).  The
+    reverse move has the same proposal probability, so plain Metropolis on the
+    reduced potential is exact.  Bead labels shift by one; the new chain is
+    ``chain[1:] + [r_new]`` or ``[r_new] + chain[:-1]``.  The regrown bead may
+    take the vacated site (the two ends were lattice neighbours).  Returns
+    ``changed=None``: every label moved, so the caller recounts bends.
+    """
+    n = len(chain)
+    if random.random() < 0.5:
+        removed, anchor = 0, n - 1      # drop the head, grow after the tail
+    else:
+        removed, anchor = n - 1, 0      # drop the tail, grow before the head
+    v = random.choice(NN_VECS)
+    r_new = _add(chain[anchor], v)
+    old = chain[removed]
+    if r_new != old and r_new in occ:
+        return False, chain, occ, None
+    if removed == 0:
+        new_chain = chain[1:] + [r_new]
+    else:
+        new_chain = [r_new] + chain[:-1]
+    return True, new_chain, (occ - {old}) | {r_new}, None
+
+
 MOVE_FUNCS = [attempt_pivot, attempt_crankshaft, attempt_end_move]
 MOVE_NAMES = ["pivot", "crankshaft", "end"]
+# Reptation is not in MOVE_FUNCS: with reptation_fraction == 0 (the default) the
+# move draw, the counters (3 rows) and every output are exactly the historical
+# ones.  With reptation_fraction > 0 each step first draws random() < fraction,
+# and reptation gets counter row 3.
+REPTATION_MOVE_NAME = "reptation"
 # Counter columns per move type (move-resolved acceptance diagnostics).
 #   proposed            : move type selected
 #   geometrically_valid : proposal preserves lattice connectivity / self-avoidance
@@ -1118,9 +1151,31 @@ _N_MOVES = len(MOVE_FUNCS)
 _N_MOVE_COLS = len(MOVE_COUNTER_COLS)
 
 
-def new_move_counters() -> np.ndarray:
-    """Zeroed (n_moves, 4) counter block: proposed/valid/state_changing/accepted."""
-    return np.zeros((_N_MOVES, _N_MOVE_COLS), dtype=np.int64)
+_REPTATION_IDX = _N_MOVES
+
+
+def new_move_counters(reptation: bool = False) -> np.ndarray:
+    """Zeroed (n_moves, 4) counter block: proposed/valid/state_changing/accepted.
+    One extra row (index 3) for reptation when ``reptation`` is True."""
+    return np.zeros((_N_MOVES + int(bool(reptation)), _N_MOVE_COLS), dtype=np.int64)
+
+
+def validate_reptation_fraction(fraction) -> float:
+    """Reptation proposal probability per step, in [0, 1).  Reptation alone is
+    not ergodic, so the other moves must keep a nonzero share."""
+    f = float(fraction)
+    if not (math.isfinite(f) and 0.0 <= f < 1.0):
+        raise ValueError(f"reptation_fraction must be in [0, 1), got {fraction!r}")
+    return f
+
+
+def ensure_reptation_counters(replica: "Replica") -> np.ndarray:
+    """Give ``replica`` a reptation counter row (row 3) if it lacks one."""
+    c = np.asarray(replica.move_counters, dtype=np.int64)
+    if c.shape[0] < _N_MOVES + 1:
+        c = np.vstack([c, np.zeros((_N_MOVES + 1 - c.shape[0], _N_MOVE_COLS), dtype=np.int64)])
+        replica.move_counters = np.ascontiguousarray(c)
+    return replica.move_counters
 
 
 def _seed_all(seed: int) -> None:
@@ -1324,7 +1379,7 @@ class Replica:
 def mc_sweep(
     replica: Replica, steps: int,
     model_name: str, params, Tref: float, Tscale: float,
-    kappa_bend: float = 0.0, n_beads=None,
+    kappa_bend: float = 0.0, n_beads=None, reptation_fraction: float = 0.0,
 ) -> None:
     """Run `steps` local Metropolis moves on `replica` in-place.
 
@@ -1345,9 +1400,17 @@ def mc_sweep(
     du = u_new - u_old criterion, so kappa_bend = 0 reproduces old seeded sampling
     exactly (the bend term contributes 0.0 and draws no extra random numbers) and
     kappa_bend > 0 preserves the existing bending-enabled behaviour.
+
+    ``reptation_fraction`` (default 0) is the per-step probability of a
+    reptation proposal (:func:`attempt_reptation`); otherwise one of the three
+    historical moves is drawn as before.  At 0 no extra random number is drawn,
+    so the sweep is bit-for-bit the historical one.
     """
     T     = replica.T
     state = replica.state
+    rep_frac = validate_reptation_fraction(reptation_fraction)
+    if rep_frac > 0.0:
+        ensure_reptation_counters(replica)
     counters = replica.move_counters
     kappa_bend = float(kappa_bend)
     # Runtime chain length for m^2/(2N), q=m/N, or validation that a local degree
@@ -1358,9 +1421,14 @@ def mc_sweep(
 
     for _ in range(steps):
         replica.local_prop += 1
-        move_idx = random.randrange(_N_MOVES)
-        counters[move_idx, 0] += 1                       # proposed
-        ok, chain_new, occ_new, changed = MOVE_FUNCS[move_idx](state.chain, state.occ)
+        if rep_frac > 0.0 and random.random() < rep_frac:
+            move_idx = _REPTATION_IDX
+            counters[move_idx, 0] += 1                   # proposed
+            ok, chain_new, occ_new, changed = attempt_reptation(state.chain, state.occ)
+        else:
+            move_idx = random.randrange(_N_MOVES)
+            counters[move_idx, 0] += 1                   # proposed
+            ok, chain_new, occ_new, changed = MOVE_FUNCS[move_idx](state.chain, state.occ)
         if not ok:
             continue
         counters[move_idx, 1] += 1                       # geometrically valid
@@ -1395,7 +1463,10 @@ def mc_sweep(
 
         # Bending penalty is a fixed reduced (dimensionless) term; it is NOT
         # folded into state.E, which stays the contact energy in model units.
-        dn_bend = delta_bends(state.chain, chain_new, changed)
+        if changed is None:          # reptation relabels every bead: full recount
+            dn_bend = count_bends(chain_new) - state.n_bend
+        else:
+            dn_bend = delta_bends(state.chain, chain_new, changed)
 
         du = u_new - u_old + kappa_bend * dn_bend
         if _metropolis_accept(du):
@@ -1477,11 +1548,13 @@ RNG_SCHEMES = ("auto", "per-lane")
 
 
 def sweep_replica(kernel: str, replica: Replica, steps: int, model_name: str, params,
-                  Tref: float, Tscale: float, kappa_bend: float = 0.0, n_beads=None) -> None:
+                  Tref: float, Tscale: float, kappa_bend: float = 0.0, n_beads=None,
+                  reptation_fraction: float = 0.0) -> None:
     """Run ``steps`` local moves on ``replica`` with the resolved kernel."""
     if kernel == "numba":
         _kernel_module().mc_sweep_numba(_sys.modules[__name__], replica, steps, model_name,
-                                        params, Tref, Tscale, kappa_bend, n_beads)
+                                        params, Tref, Tscale, kappa_bend, n_beads,
+                                        reptation_fraction=reptation_fraction)
         if _DEBUG_CONTACTS:
             st = replica.state
             if configuration_dependent_model(model_name):
@@ -1494,7 +1567,8 @@ def sweep_replica(kernel: str, replica: Replica, steps: int, model_name: str, pa
         return
     if kernel != "python":
         raise ValueError(f"unresolved sampler kernel {kernel!r}")
-    mc_sweep(replica, steps, model_name, params, Tref, Tscale, kappa_bend, n_beads)
+    mc_sweep(replica, steps, model_name, params, Tref, Tscale, kappa_bend, n_beads,
+             reptation_fraction=reptation_fraction)
 
 
 def configuration_dependent_model(model_name: str) -> bool:
@@ -1503,7 +1577,8 @@ def configuration_dependent_model(model_name: str) -> bool:
 
 def resolve_sampler_kernel(requested: str, model_name: str, params, Tref: float,
                            Tscale: float, kappa_bend: float, N: int, Ts,
-                           verbose: bool = False) -> tuple[str, dict]:
+                           verbose: bool = False,
+                           reptation_fraction: float = 0.0) -> tuple[str, dict]:
     """Return (kernel, info).  ``info`` records the choice and the self-check."""
     requested = str(requested)
     if requested not in SAMPLER_KERNELS:
@@ -1522,7 +1597,8 @@ def resolve_sampler_kernel(requested: str, model_name: str, params, Tref: float,
     # failed check (check["_exception"] holds it); errors from the Python
     # reference sweep propagate.  The check runs once, before any sampling.
     check = _ik.selfcheck(_sys.modules[__name__], model_name, params, Tref, Tscale,
-                          float(kappa_bend), int(N), list(np.asarray(Ts, dtype=float)))
+                          float(kappa_bend), int(N), list(np.asarray(Ts, dtype=float)),
+                          reptation_fraction=float(reptation_fraction))
     exc = check.pop("_exception", None)
     info["selfcheck"] = check
     if not check.get("ok"):
@@ -1564,6 +1640,7 @@ def evolve_replica_worker(
     kappa_bend: float = 0.0,
     n_beads=None,
     kernel: str = "python",
+    reptation_fraction: float = 0.0,
 ) -> tuple["ChainState", int, int, np.ndarray]:
     """Deterministically sweep one lane without transferring trajectories.
 
@@ -1581,7 +1658,7 @@ def evolve_replica_worker(
         move_counters=np.asarray(move_counters, dtype=np.int64).copy(),
     )
     sweep_replica(kernel, replica, steps, model_name, params, Tref, Tscale,
-                  kappa_bend, n_beads)
+                  kappa_bend, n_beads, reptation_fraction=reptation_fraction)
     return (replica.state, replica.local_acc, replica.local_prop,
             replica.move_counters)
 
@@ -1679,6 +1756,7 @@ def run_remd(
     kappa_bend: float = 0.0,
     kernel: str = "python",
     rng_scheme: str = "auto",
+    reptation_fraction: float = 0.0,
 ) -> tuple[list[Replica], np.ndarray, np.ndarray]:
     """
     Run REMD.
@@ -1708,6 +1786,10 @@ def run_remd(
     in the swap criterion (see :func:`swap_log_accept`), so swap acceptance is
     unaffected.  At the default 0.0 the sampler is bit-for-bit the original.
 
+    ``reptation_fraction`` (default 0.0 = off, bit-for-bit the original) adds
+    slithering-snake moves to the local sweeps with that per-step probability;
+    see :func:`attempt_reptation`.
+
     The target ensemble, local Metropolis rule, and swap criterion are
     unchanged by structural recording or snapshotting; all of that work happens
     in the main process after the sweeps/swaps for a cycle complete.
@@ -1727,8 +1809,10 @@ def run_remd(
         raise ValueError(f"rng_scheme must be one of {RNG_SCHEMES}, got {rng_scheme!r}")
     # Resolve the kernel before seeding: the self-check restores the global
     # random state it uses, and is followed by the run's own seeding below.
+    reptation_fraction = validate_reptation_fraction(reptation_fraction)
     kernel, kernel_info = resolve_sampler_kernel(
-        kernel, model_name, params, Tref, Tscale, kappa_bend, N, Ts, verbose=verbose)
+        kernel, model_name, params, Tref, Tscale, kappa_bend, N, Ts, verbose=verbose,
+        reptation_fraction=reptation_fraction)
     per_lane = (n_workers > 1) or (str(rng_scheme) == "per-lane")
     kernel_info["rng_scheme"] = "per-lane" if per_lane else "serial"
     if diag_store is not None:
@@ -1781,6 +1865,7 @@ def run_remd(
             state=ChainState.initial_straight(
                 N, float(T), model_name, params, Tref, Tscale
             ),
+            move_counters=new_move_counters(reptation=reptation_fraction > 0.0),
         )
         for T in Ts
     ]
@@ -1834,6 +1919,7 @@ def run_remd(
                         replicas[k].move_counters,
                         steps_per_swap, model_name, params, Tref, Tscale,
                         worker_seeds[k], kappa_bend, n_beads, kernel,
+                        reptation_fraction,
                     )
                     for k in range(nT)
                 ]
@@ -1853,13 +1939,15 @@ def run_remd(
                     try:
                         random.seed(int(base_seed + 100_000 * cycle + k))
                         sweep_replica(kernel, rep, steps_per_swap, model_name, params,
-                                      Tref, Tscale, kappa_bend, n_beads)
+                                      Tref, Tscale, kappa_bend, n_beads,
+                                      reptation_fraction=reptation_fraction)
                     finally:
                         random.setstate(saved_state)
             else:
                 for rep in replicas:
                     sweep_replica(kernel, rep, steps_per_swap, model_name, params,
-                                  Tref, Tscale, kappa_bend, n_beads)
+                                  Tref, Tscale, kappa_bend, n_beads,
+                                  reptation_fraction=reptation_fraction)
 
             t1 = time.perf_counter()
             t_sweep_total += t1 - t0
@@ -2730,7 +2818,8 @@ def save_move_acceptance_csv(
         w.writerow(MOVE_ACCEPTANCE_CSV_COLUMNS)
         for i, rep in enumerate(replicas):
             counters = np.asarray(rep.move_counters, dtype=np.int64)
-            for mi, mname in enumerate(MOVE_NAMES):
+            names = (MOVE_NAMES + [REPTATION_MOVE_NAME])[:counters.shape[0]]
+            for mi, mname in enumerate(names):
                 prop = int(counters[mi, 0])
                 valid = int(counters[mi, 1])
                 state_changing = int(counters[mi, 2])
@@ -5654,6 +5743,10 @@ def main() -> None:
                          "taken from the summary (legacy summaries count as 0) and this "
                          "flag, if given, must match it. Otherwise defaults to 0 = "
                          "original behaviour.")
+    ap.add_argument("--reptation-fraction", dest="reptation_fraction", type=float, default=0.0,
+                    help="per-step probability of a reptation (slithering-snake) proposal, "
+                         "in [0, 1). 0 (default) = the historical pivot/crankshaft/end sweep, "
+                         "bit for bit. Speeds up collapsed long chains; e.g. 0.25-0.5.")
     ap.add_argument("--burnin-frac",    type=float, default=0.7,     help="fraction of trajectory to discard as burnin")
     ap.add_argument("--n-workers",      type=int,   default=6,       help="parallel workers for local sweeps (1 = serial)")
     ap.add_argument(
@@ -5926,6 +6019,7 @@ def main() -> None:
         raise ValueError("--n-workers must be >= 1")
     if not (0.0 <= args.burnin_frac < 1.0):
         raise ValueError("--burnin-frac must be in [0, 1)")
+    validate_reptation_fraction(args.reptation_fraction)
     if not math.isfinite(args.rg_scale) or args.rg_scale <= 0:
         raise ValueError("--rg-scale must be finite and positive")
     # --kappa-bend (default None) is validated and reconciled against any fit
@@ -6082,6 +6176,8 @@ def main() -> None:
         print(f"Fit summary: {fit_summary_json}")
     print(f"Bending penalty: kappa_bend = {kappa_bend:g} "
           f"({'enabled' if bending_enabled else 'disabled'}; {BEND_DEFINITION})")
+    if args.reptation_fraction > 0.0:
+        print(f"Reptation moves: fraction {args.reptation_fraction:g} of local steps")
     print("Parameters:")
     for name, val in zip(param_names, model_params):
         print(f"  {name} = {val:.8g}")
@@ -6233,6 +6329,7 @@ def main() -> None:
             kappa_bend=float(kappa_bend),
             kernel=str(args.kernel),
             rng_scheme=str(args.rng_scheme),
+            reptation_fraction=float(args.reptation_fraction),
         )
         # Mark the snapshot file complete ONLY after run_remd returns normally.
         if snapshot_writer is not None:
@@ -6446,6 +6543,7 @@ def main() -> None:
         "bending_enabled": bool(bending_enabled),
         "bend_definition": BEND_DEFINITION,
         "bend_fraction": [float(v) for v in bend_fraction],
+        "reptation_fraction": float(args.reptation_fraction),
         "structural_observables_enabled": bool(structural_observables),
         "structural_stride": int(structural_stride_eff),
         "save_m_r_trajectories": bool(args.save_m_r_trajectories),

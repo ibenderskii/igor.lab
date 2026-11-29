@@ -18,6 +18,9 @@ code; the arithmetic is unchanged.  How bit-identity is kept:
   chosen move (pivot: randrange(1, N-1), choice(ROT_MATS); crankshaft:
   randrange(1, N-1); end: random(), choice(NN_VECS)), then one ``random()``
   only when du > 0 -- the same calls in the same order as the Python moves.
+  With ``reptation_fraction`` f > 0 each step first draws ``random() < f``;
+  reptation then draws random() (which end) and choice(NN_VECS), as
+  ``attempt_reptation`` does.  At f = 0 nothing extra is drawn.
 * Potentials: the same IEEE operations in the same order as
   ``_u_linear_value`` / ``_u_contact_quadratic_value`` /
   ``_u_saturating_cooperative_value`` (no fast-math).  b(T), kappa(T), A0 and
@@ -260,7 +263,7 @@ def _u_local(b, A0, q_sat, m, hist, s_cache, key_base):
 @njit(cache=True)
 def _sweep(chain, grid, lbits, mt, st, steps, kind, T, b, kappa, A0, q_sat, n_f, kb,
            scal, counters, newt, deg, hist, hist_new, ddeg, mark, touched,
-           s_cache, key_base):
+           s_cache, key_base, rep_frac):
     """Run ``steps`` local Metropolis steps in place.
 
     ``s_cache`` is the local-coordination sum cache for the local model and
@@ -268,6 +271,7 @@ def _sweep(chain, grid, lbits, mt, st, steps, kind, T, b, kappa, A0, q_sat, n_f,
     prunes every degree-tracking branch from it (the tracking code, even when
     not executed, roughly halves the speed of the scalar kernels).
     scal = [m, n_bend, local_acc, local_prop] (int64, updated in place).
+    ``rep_frac`` > 0 enables reptation (move index 3; ``counters`` needs 4 rows).
     Returns (E of the last accepted move, whether any move was accepted).
     """
     n = chain.shape[0]
@@ -284,12 +288,16 @@ def _sweep(chain, grid, lbits, mt, st, steps, kind, T, b, kappa, A0, q_sat, n_f,
         u_cur = _u_scalar(kind, b, kappa, A0, q_sat, n_f, m)
     for _step in range(steps):
         lprop += 1
-        mi = _randbelow(mt, st, 3)
+        if rep_frac > 0.0 and _rand_random(mt, st) < rep_frac:
+            mi = 3
+        else:
+            mi = _randbelow(mt, st, 3)
         counters[mi, 0] += 1
         ntouch = 0
         dm = 0
         dn = 0
         k = -1
+        knew = 0
         nx = 0
         ny = 0
         nz = 0
@@ -363,6 +371,55 @@ def _sweep(chain, grid, lbits, mt, st, steps, kind, T, b, kappa, A0, q_sat, n_f,
                         newt[i + 1, 0], newt[i + 1, 1], newt[i + 1, 2])
                   - _bend(chain[a, 0], chain[a, 1], chain[a, 2], px, py, pz,
                           chain[i + 1, 0], chain[i + 1, 1], chain[i + 1, 2]))
+        elif mi == 3:
+            # ---- reptation: drop end bead k, regrow it next to the other end --
+            k = 0 if _rand_random(mt, st) < 0.5 else n - 1
+            att = n - 1 if k == 0 else 0          # the new bead bonds to this bead
+            part = 1 if k == 0 else n - 2         # bond partner of the removed bead
+            v0 = _randbelow(mt, st, 6)
+            nx = chain[att, 0] + NNV[v0, 0]
+            ny = chain[att, 1] + NNV[v0, 1]
+            nz = chain[att, 2] + NNV[v0, 2]
+            o = grid[_cell(nx, ny, nz, lbits, mask)] - 1
+            if o >= 0 and o != k:                 # the vacated site itself is allowed
+                continue
+            counters[3, 1] += 1
+            counters[3, 2] += 1                   # labels shift: always state-changing
+            bx = chain[k, 0]
+            by = chain[k, 1]
+            bz = chain[k, 2]
+            for v in range(6):
+                o = grid[_cell(bx + NNV[v, 0], by + NNV[v, 1], bz + NNV[v, 2], lbits, mask)] - 1
+                if o >= 0 and o != k and o != part:          # contacts the removed bead loses
+                    dm -= 1
+                    if s_cache is not None:
+                        if mark[o] == 0:
+                            mark[o] = 1
+                            touched[ntouch] = o
+                            ntouch += 1
+                        ddeg[o] -= 1
+                o = grid[_cell(nx + NNV[v, 0], ny + NNV[v, 1], nz + NNV[v, 2], lbits, mask)] - 1
+                if o >= 0 and o != k and o != att:           # contacts the new bead makes
+                    dm += 1
+                    knew += 1
+                    if s_cache is not None:
+                        if mark[o] == 0:
+                            mark[o] = 1
+                            touched[ntouch] = o
+                            ntouch += 1
+                        ddeg[o] += 1
+            # one angle disappears next to the removed end, one appears at the anchor
+            if k == 0:
+                dn = (_bend(chain[n - 2, 0], chain[n - 2, 1], chain[n - 2, 2],
+                            chain[n - 1, 0], chain[n - 1, 1], chain[n - 1, 2], nx, ny, nz)
+                      - _bend(chain[0, 0], chain[0, 1], chain[0, 2], chain[1, 0], chain[1, 1],
+                              chain[1, 2], chain[2, 0], chain[2, 1], chain[2, 2]))
+            else:
+                dn = (_bend(nx, ny, nz, chain[0, 0], chain[0, 1], chain[0, 2],
+                            chain[1, 0], chain[1, 1], chain[1, 2])
+                      - _bend(chain[n - 3, 0], chain[n - 3, 1], chain[n - 3, 2],
+                              chain[n - 2, 0], chain[n - 2, 1], chain[n - 2, 2],
+                              chain[n - 1, 0], chain[n - 1, 1], chain[n - 1, 2]))
         else:
             if mi == 1:
                 # ---- crankshaft: flip the corner bead k --------------------
@@ -457,6 +514,9 @@ def _sweep(chain, grid, lbits, mt, st, steps, kind, T, b, kappa, A0, q_sat, n_f,
                         raise ValueError("coordination degree left [0, 6]")
                     hist_new[deg[x]] -= 1
                     hist_new[kn] += 1
+            if mi == 3:                           # the removed bead leaves, the new one joins
+                hist_new[deg[k]] -= 1
+                hist_new[knew] += 1
         if s_cache is not None:
             u_new = _u_local(b, A0, q_sat, m_new, hist_new, s_cache, key_base)
         else:
@@ -470,6 +530,26 @@ def _sweep(chain, grid, lbits, mt, st, steps, kind, T, b, kappa, A0, q_sat, n_f,
                     chain[j, 0] = newt[j, 0]
                     chain[j, 1] = newt[j, 1]
                     chain[j, 2] = newt[j, 2]
+                    grid[_cell(chain[j, 0], chain[j, 1], chain[j, 2], lbits, mask)] = j + 1
+            elif mi == 3:
+                grid[_cell(bx, by, bz, lbits, mask)] = 0
+                if k == 0:
+                    for j in range(n - 1):
+                        chain[j, 0] = chain[j + 1, 0]
+                        chain[j, 1] = chain[j + 1, 1]
+                        chain[j, 2] = chain[j + 1, 2]
+                    chain[n - 1, 0] = nx
+                    chain[n - 1, 1] = ny
+                    chain[n - 1, 2] = nz
+                else:
+                    for j in range(n - 1, 0, -1):
+                        chain[j, 0] = chain[j - 1, 0]
+                        chain[j, 1] = chain[j - 1, 1]
+                        chain[j, 2] = chain[j - 1, 2]
+                    chain[0, 0] = nx
+                    chain[0, 1] = ny
+                    chain[0, 2] = nz
+                for j in range(n):                # every label moved by one
                     grid[_cell(chain[j, 0], chain[j, 1], chain[j, 2], lbits, mask)] = j + 1
             else:
                 grid[_cell(bx, by, bz, lbits, mask)] = 0
@@ -491,6 +571,15 @@ def _sweep(chain, grid, lbits, mt, st, steps, kind, T, b, kappa, A0, q_sat, n_f,
                     deg[x] += ddeg[x]
                 for t in range(7):
                     hist[t] = hist_new[t]
+                if mi == 3:                       # shift degrees with the labels
+                    if k == 0:
+                        for j in range(n - 1):
+                            deg[j] = deg[j + 1]
+                        deg[n - 1] = knew
+                    else:
+                        for j in range(n - 1, 0, -1):
+                            deg[j] = deg[j - 1]
+                        deg[0] = knew
         if s_cache is not None:
             for t in range(ntouch):
                 x = touched[t]
@@ -552,7 +641,8 @@ def _check_move_tables(R) -> None:
 
 
 def mc_sweep_numba(R, replica, steps: int, model_name: str, params, Tref: float,
-                   Tscale: float, kappa_bend: float = 0.0, n_beads=None) -> None:
+                   Tscale: float, kappa_bend: float = 0.0, n_beads=None,
+                   reptation_fraction: float = 0.0) -> None:
     """Bit-identical replacement for ``R.mc_sweep`` (R = remd_uniform_chain_2_new).
 
     Consumes and advances the module-level ``random`` state exactly as the
@@ -599,9 +689,15 @@ def mc_sweep_numba(R, replica, steps: int, model_name: str, params, Tref: float,
     s_cache = _s_cache(q_sat, N)
     scal = np.array([int(state.m), int(state.n_bend), int(replica.local_acc),
                      int(replica.local_prop)], dtype=np.int64)
+    rep_frac = R.validate_reptation_fraction(reptation_fraction)
+    if rep_frac > 0.0:
+        R.ensure_reptation_counters(replica)
     counters = replica.move_counters
-    if counters.dtype != np.int64 or not counters.flags.c_contiguous or counters.shape != (3, 4):
-        raise ValueError("move_counters must be a C-contiguous (3, 4) int64 array")
+    rows = 4 if rep_frac > 0.0 else counters.shape[0]
+    if (counters.dtype != np.int64 or not counters.flags.c_contiguous
+            or counters.shape != (rows, 4) or rows not in (3, 4)):
+        raise ValueError("move_counters must be a C-contiguous (3, 4) int64 array "
+                         "((4, 4) with reptation)")
     rs = random.getstate()
     mt, st = mt_from_state(rs)
     _grid_fill(grid, chain, lbits, 1)
@@ -618,7 +714,8 @@ def mc_sweep_numba(R, replica, steps: int, model_name: str, params, Tref: float,
             float(A0), float(q_sat), n_f, kb, scal, counters,
             np.zeros_like(chain), deg, hist, np.zeros(7, dtype=np.int64),
             np.zeros(N, dtype=np.int64), np.zeros(N, dtype=np.int8),
-            np.zeros(2 * N, dtype=np.int64), (s_cache if track else None), int(N + 1))
+            np.zeros(2 * N, dtype=np.int64), (s_cache if track else None), int(N + 1),
+            float(rep_frac))
     finally:
         _grid_fill(grid, chain, lbits, 0)
     random.setstate(state_from_mt(mt, st, rs))
@@ -676,7 +773,8 @@ def _snapshot(rep) -> tuple:
 
 
 def selfcheck(R, model_name: str, params, Tref: float, Tscale: float, kappa_bend: float,
-              N: int, temps, steps: int = 2000, warm: int = 1000, seed: int = 20261102) -> Dict[str, Any]:
+              N: int, temps, steps: int = 2000, warm: int = 1000, seed: int = 20261102,
+              reptation_fraction: float = 0.0) -> Dict[str, Any]:
     """Compare the Python and Numba sweeps from identical states on THIS machine.
 
     For the lowest, middle and highest temperature: grow a chain with the Python
@@ -692,6 +790,8 @@ def selfcheck(R, model_name: str, params, Tref: float, Tscale: float, kappa_bend
     """
     import copy
     info: Dict[str, Any] = {"ok": False, "steps": int(steps), "temperatures": []}
+    if reptation_fraction:
+        info["reptation_fraction"] = float(reptation_fraction)
     if not NUMBA_AVAILABLE:
         info["reason"] = "numba not importable"
         return info
@@ -703,15 +803,17 @@ def selfcheck(R, model_name: str, params, Tref: float, Tscale: float, kappa_bend
             random.seed(seed)
             st0 = R.ChainState.initial_straight(int(N), T, model_name, params, Tref, Tscale)
             rep0 = R.Replica(T=T, state=st0)
-            R.mc_sweep(rep0, int(warm), model_name, params, Tref, Tscale, kappa_bend, int(N))
+            R.mc_sweep(rep0, int(warm), model_name, params, Tref, Tscale, kappa_bend, int(N),
+                       reptation_fraction=reptation_fraction)
             a, b = copy.deepcopy(rep0), copy.deepcopy(rep0)
             s0 = random.getstate()
-            R.mc_sweep(a, int(steps), model_name, params, Tref, Tscale, kappa_bend, int(N))
+            R.mc_sweep(a, int(steps), model_name, params, Tref, Tscale, kappa_bend, int(N),
+                       reptation_fraction=reptation_fraction)
             sa = random.getstate()
             random.setstate(s0)
             try:
                 mc_sweep_numba(R, b, int(steps), model_name, params, Tref, Tscale,
-                               kappa_bend, int(N))
+                               kappa_bend, int(N), reptation_fraction=reptation_fraction)
             except Exception as exc:  # compilation (e.g. TypingError) or runtime failure
                 info["temperatures"].append({"T": T, "identical": False})
                 record_selfcheck_exception(info, exc, f"numba sweep raised at T={T}")

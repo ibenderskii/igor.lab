@@ -304,6 +304,8 @@ def _build_command(
         command += ["--kernel", str(args.kernel)]
     if getattr(args, "rng_scheme", None) is not None:
         command += ["--rng-scheme", str(args.rng_scheme)]
+    if getattr(args, "reptation_fraction", None) is not None:
+        command += ["--reptation-fraction", repr(float(args.reptation_fraction))]
     if getattr(args, "save_configurations", False):
         # Post-burn-in snapshots only; appended only when requested so the
         # commands (and run fingerprints) of existing experiments are unchanged.
@@ -990,6 +992,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--rng-scheme", dest="rng_scheme", choices=["auto", "per-lane"], default=None,
         help="forwarded to the REMD script as --rng-scheme; 'per-lane' with "
              "--n-workers 1 reproduces an --n-workers >= 2 run on one core",
+    )
+    parser.add_argument(
+        "--reptation-fraction", dest="reptation_fraction", type=float, default=None,
+        help="forwarded to the REMD script as --reptation-fraction (omitted when not "
+             "given, so existing run fingerprints are unchanged); e.g. 0.5 for long chains",
     )
     parser.add_argument(
         "--save-configurations", action="store_true", dest="save_configurations",
