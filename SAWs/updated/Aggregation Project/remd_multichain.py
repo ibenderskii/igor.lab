@@ -894,6 +894,9 @@ class MultiReplica:
     init_m_inter: int = 0
     init_mean_chain_rg_lattice: float = 0.0  # lattice units (rg_scale applied downstream)
     init_largest_cluster_size: int = 0
+    # Initial-state kind (equilibration v2): "dispersed", "aggregated",
+    # "aggregated-compact" or "init_from"; reported only when not all dispersed.
+    init_kind: str = "dispersed"
 
     def local_acceptance_rate(self) -> float:
         c = np.asarray(self.move_counters, dtype=np.int64)
@@ -985,27 +988,94 @@ def _init_lane_seed(base_seed: int, lane: int) -> int:
     return int(base_seed) + INITIALIZATION_SEED_STRIDE * int(lane)
 
 
+INIT_STATES = ("dispersed", "aggregated", "aggregated-compact", "mixed")
+
+
+def _lane_init_kinds(Ts, init_state: str, init_aggregated_above=None) -> List[str]:
+    """Per-lane initial-state kind for ``--init-state`` (``mixed``: T >= T* aggregated)."""
+    if init_state not in INIT_STATES:
+        raise ValueError(f"init_state must be one of {INIT_STATES}, got {init_state!r}")
+    Ts = [float(t) for t in Ts]
+    if init_state == "mixed":
+        if init_aggregated_above is None:
+            raise ValueError("--init-state mixed requires --init-aggregated-above")
+        tstar = float(init_aggregated_above)
+        if not (min(Ts) <= tstar <= max(Ts)):
+            raise ValueError(
+                f"--init-aggregated-above {tstar:g} lies outside the ladder "
+                f"[{min(Ts):g}, {max(Ts):g}]")
+        return ["aggregated" if T >= tstar else "dispersed" for T in Ts]
+    if init_aggregated_above is not None:
+        raise ValueError("--init-aggregated-above applies only to --init-state mixed")
+    return [init_state] * len(Ts)
+
+
+def _init_lane_state(kind: str, M: int, N: int, L: int, seed: int,
+                     track_degrees: bool) -> MultiChainState:
+    """Build one lane's starting state (top level: runs in pool workers too)."""
+    if kind == "dispersed":
+        return mcs.initialize_dispersed_state(M, N, L, seed=seed, track_degrees=track_degrees)
+    if kind == "aggregated":
+        return mcs.initialize_aggregated_state(M, N, L, seed=seed, track_degrees=track_degrees)
+    if kind == "aggregated-compact":
+        return mcs.initialize_compact_aggregated_state(M, N, L, track_degrees=track_degrees)
+    raise ValueError(f"unknown initial-state kind {kind!r}")
+
+
 def _build_independent_replicas(
     Ts: np.ndarray, M: int, N: int, L: int, base_seed: int,
     cluster_contact_threshold: int, track_degrees: bool = False,
+    init_state: str = "dispersed", init_aggregated_above=None, init_states=None,
+    cluster_counters: bool = False, executor=None,
 ) -> List[MultiReplica]:
     """One independently initialized :class:`MultiReplica` per temperature lane.
 
     Each lane is grown from its own deterministic seed so REMD walkers do not all
     start from a single shared configuration.  Per-lane initial observables are
-    recorded on the replica for the run summary.  This runs in the main process
-    only, so serial and multiprocessing runs share identical starting states.
+    recorded on the replica for the run summary.  Starting states are a pure
+    function of (seed, lane, init options), so serial and multiprocessing runs
+    share identical starting states; ``executor`` only parallelizes building them.
+
+    ``init_state`` selects dispersed (default, unchanged), ``aggregated``
+    (attach-growth, seeded per lane), ``aggregated-compact`` (deterministic
+    serpentine globules; ``init_seed`` -1) or ``mixed`` (aggregated for lanes with
+    T >= ``init_aggregated_above``).  ``init_states`` (a list of (M, N, 3) unwrapped
+    coordinate arrays, one per lane) overrides it (``--init-from``); caches are
+    rebuilt from the coordinates.  ``cluster_counters`` allocates the 7-row move
+    counter block used when cluster moves are on.
     """
+    nT = len(Ts)
+    if init_states is not None:
+        if len(init_states) != nT:
+            raise ValueError(f"init_states has {len(init_states)} lanes, need {nT}")
+        kinds = ["init_from"] * nT
+        seeds = [-1] * nT
+        states = [mcs.make_state(np.asarray(c, dtype=np.int64), L, track_degrees=track_degrees)
+                  for c in init_states]
+        for s in states:
+            if s.coords_unwrapped.shape != (M, N, 3):
+                raise ValueError(f"init state shape {s.coords_unwrapped.shape} != {(M, N, 3)}")
+            mcs.validate_state(s)
+    else:
+        kinds = _lane_init_kinds(Ts, init_state, init_aggregated_above)
+        seeds = [(-1 if kind == "aggregated-compact" else _init_lane_seed(base_seed, lane))
+                 for lane, kind in enumerate(kinds)]
+        args = [(kind, M, N, L, seed, track_degrees) for kind, seed in zip(kinds, seeds)]
+        if executor is not None and any(k != "dispersed" for k in kinds):
+            states = [f.result() for f in [executor.submit(_init_lane_state, *a) for a in args]]
+        else:
+            states = [_init_lane_state(*a) for a in args]
     replicas: List[MultiReplica] = []
     for lane, T in enumerate(Ts):
-        init_seed = _init_lane_seed(base_seed, lane)
-        state = mcs.initialize_dispersed_state(M, N, L, seed=init_seed,
-                                               track_degrees=track_degrees)
+        state = states[lane]
         clu = obs.cluster_summary(state, cluster_contact_threshold)
         rep = MultiReplica(T=float(T), state=state)
+        if cluster_counters:
+            rep.move_counters = mvs.new_move_counters(cluster=True)
         rep.coord_k_intra_by_position = np.zeros(N, dtype=np.int64)
         rep.coord_k_inter_by_position = np.zeros(N, dtype=np.int64)
-        rep.init_seed = int(init_seed)
+        rep.init_seed = int(seeds[lane])
+        rep.init_kind = str(kinds[lane])
         rep.init_m_intra = int(state.counts.intra)
         rep.init_m_inter = int(state.counts.inter)
         rep.init_mean_chain_rg_lattice = float(mcs.per_chain_rg(state).mean())
@@ -1031,6 +1101,7 @@ def run_remd_multichain(
     snapshot_writer=None, snapshot_stride: int = 1, snapshot_start_cycle: int = 0,
     degree_weights=DEFAULT_DEGREE_WEIGHTS, burnin_frac: float = 0.5,
     kernel: str = "python",
+    init_state: str = "dispersed", init_aggregated_above=None, init_states=None,
 ) -> Tuple[List[MultiReplica], np.ndarray, np.ndarray, np.ndarray]:
     """Run multi-chain REMD.
 
@@ -1045,6 +1116,10 @@ def run_remd_multichain(
     coordination accumulators, with the same index rule as
     :func:`multichain_observables.compute_statistics` (default 0.5, the CLI
     default); it never affects sampling.
+
+    ``init_state`` / ``init_aggregated_above`` / ``init_states`` choose the
+    starting states (see :func:`_build_independent_replicas`); the default
+    ``"dispersed"`` is the historical initialization, unchanged.
     """
     if seed is None:
         seed = random.SystemRandom().randrange(1, 2 ** 31)
@@ -1087,31 +1162,34 @@ def run_remd_multichain(
     n_reptation = int(reptation_sweeps_per_swap) * M
     n_rotation = int(rotation_sweeps_per_swap) * M
 
-    # Each REMD lane begins from its OWN independently generated dispersed state
-    # (deterministic per-lane seeds); no shared starting configuration.
-    replicas = _build_independent_replicas(
-        Ts, M, N, L, base_seed, cluster_contact_threshold,
-        track_degrees=track_degrees)
-    # Coordination accumulators use exactly compute_statistics' burn-in index.
-    coord_start = obs._post_burnin(n_cycles, burnin_frac)
-    for rep in replicas:
-        rep.coord_start_cycle = int(coord_start)
-
-    swap_props = np.zeros(max(nT - 1, 0), dtype=np.int64)
-    swap_accs = np.zeros(max(nT - 1, 0), dtype=np.int64)
-    lane_walker = np.arange(nT, dtype=np.int64)   # walker currently in lane k
-    walker_lane = np.arange(nT, dtype=np.int64)   # lane of walker w
-    walker_lane_history = np.empty((n_cycles, nT), dtype=np.int32)
-
-    save_configurations = snapshot_writer is not None
-    report_every = max(1, n_cycles // 10)
-
     executor = (
         ProcessPoolExecutor(max_workers=min(n_workers, nT),
                             mp_context=_mp.get_context("spawn"))
         if n_workers > 1 else None)
 
     try:
+        # Each REMD lane begins from its OWN independently generated state
+        # (deterministic per-lane seeds); no shared starting configuration.
+        # The pool only parallelizes building non-dispersed starting states.
+        replicas = _build_independent_replicas(
+            Ts, M, N, L, base_seed, cluster_contact_threshold,
+            track_degrees=track_degrees, init_state=init_state,
+            init_aggregated_above=init_aggregated_above, init_states=init_states,
+            executor=executor)
+        # Coordination accumulators use exactly compute_statistics' burn-in index.
+        coord_start = obs._post_burnin(n_cycles, burnin_frac)
+        for rep in replicas:
+            rep.coord_start_cycle = int(coord_start)
+
+        swap_props = np.zeros(max(nT - 1, 0), dtype=np.int64)
+        swap_accs = np.zeros(max(nT - 1, 0), dtype=np.int64)
+        lane_walker = np.arange(nT, dtype=np.int64)   # walker currently in lane k
+        walker_lane = np.arange(nT, dtype=np.int64)   # lane of walker w
+        walker_lane_history = np.empty((n_cycles, nT), dtype=np.int32)
+
+        save_configurations = snapshot_writer is not None
+        report_every = max(1, n_cycles // 10)
+
         for cycle in range(n_cycles):
             if executor is not None:
                 futures = [
@@ -1670,6 +1748,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="assert cached counts == full oracle after every accepted move")
     ap.add_argument("--no-plots", action="store_true", dest="no_plots")
     ap.add_argument("--quick-test", action="store_true", dest="quick_test")
+    # Equilibration v2 (all opt-in; the defaults reproduce the historical run).
+    eq = ap.add_argument_group("equilibration v2")
+    eq.add_argument(
+        "--init-state", choices=list(INIT_STATES), default="dispersed", dest="init_state",
+        help="starting states: 'dispersed' (historical), 'aggregated' (attach-growth: "
+             "per-lane seeded chains grown onto one cluster), 'aggregated-compact' "
+             "(deterministic melt-density serpentine globules), or 'mixed' (aggregated "
+             "for lanes with T >= --init-aggregated-above, dispersed below)")
+    eq.add_argument("--init-aggregated-above", type=float, default=None,
+                    dest="init_aggregated_above",
+                    help="temperature threshold for --init-state mixed (inside the ladder)")
     return ap
 
 
@@ -1733,6 +1822,7 @@ def main(argv=None) -> None:
     # Final guard: the resolved ladder must be 1-D, >= 2 entries, finite,
     # positive, and strictly increasing regardless of how it was produced.
     Ts = remd.validate_temperature_ladder(Ts)
+    _lane_init_kinds(Ts, args.init_state, args.init_aggregated_above)  # reject early
     (model_name, model_params, param_names, Tref, Tscale,
      parameter_source, fit_summary_json) = remd.resolve_model_params(args, Ts)
 
@@ -1839,7 +1929,8 @@ def main(argv=None) -> None:
             debug_contacts=args.debug_contacts,
             snapshot_writer=snapshot_writer, snapshot_stride=args.snapshot_stride,
             degree_weights=degree_weights, burnin_frac=args.burnin_frac,
-            kernel=args.kernel)
+            kernel=args.kernel, init_state=args.init_state,
+            init_aggregated_above=args.init_aggregated_above)
         if snapshot_writer is not None:
             snapshot_writer.update_metadata({
                 "end_time": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())})
@@ -1866,6 +1957,8 @@ def main(argv=None) -> None:
         parameter_source=parameter_source, fit_summary_json=fit_summary_json,
         kappa_bend=kappa_bend, fit_chain_length=fit_chain_length,
         cooperativity=cooperativity, degree_weights=degree_weights)
+    if _v2_options(args):  # additive v2 provenance, absent from classic runs
+        dist["lane_init_kinds"] = np.array([str(r.init_kind) for r in replicas])
 
     out_files = {
         "results_csv": mcio.save_results_csv(results, args.out_prefix),
@@ -1907,6 +2000,9 @@ def main(argv=None) -> None:
         fit_chain_length, cooperativity)
     # Implementation provenance (kernel, self-check); the data do not depend on it.
     run_summary["sampler_implementation"] = dict(LAST_SAMPLER_INFO)
+    v2_block = _equilibration_v2_summary(args, replicas)
+    if v2_block is not None:
+        run_summary["equilibration_v2"] = v2_block
     summary_path = f"{args.out_prefix}_run_summary.json"
     out_files["run_summary_json"] = summary_path
     mcio.save_run_summary(run_summary, summary_path)
@@ -1987,13 +2083,16 @@ def _snapshot_metadata(args, Ts, model_name, param_names, model_params, Tref,
     return meta
 
 
-def _initial_states_metadata(replicas, rg_scale: float = 1.0) -> list:
+def _initial_states_metadata(replicas, rg_scale: float = 1.0,
+                             include_kind: bool = False) -> list:
     """Per-lane independent-initialization provenance (seed + initial observables).
 
     ``init_mean_chain_rg`` is a length: the lattice value is stored explicitly
     and the scaled output value is ``rg_scale * init_mean_chain_rg_lattice``.
+    ``include_kind`` adds the per-lane ``init_kind`` (non-default initialization
+    only, so default run summaries are unchanged).
     """
-    return [{
+    out = [{
         "temperature_index": int(k),
         "temperature": float(rep.T),
         "init_seed": int(rep.init_seed),
@@ -2003,6 +2102,34 @@ def _initial_states_metadata(replicas, rg_scale: float = 1.0) -> list:
         "init_mean_chain_rg": float(rg_scale) * float(rep.init_mean_chain_rg_lattice),
         "init_largest_cluster_size": int(rep.init_largest_cluster_size),
     } for k, rep in enumerate(replicas)]
+    if include_kind:
+        for entry, rep in zip(out, replicas):
+            entry["init_kind"] = str(rep.init_kind)
+    return out
+
+
+def _v2_options(args) -> dict:
+    """Equilibration-v2 options that differ from their defaults (empty = classic run).
+
+    A flag counts as "on" only when its VALUE is non-default, so passing a default
+    explicitly (e.g. ``--init-state dispersed``) leaves every output unchanged.
+    """
+    opts = {}
+    if getattr(args, "init_state", "dispersed") != "dispersed":
+        opts["init_state"] = str(args.init_state)
+    if getattr(args, "init_aggregated_above", None) is not None:
+        opts["init_aggregated_above"] = float(args.init_aggregated_above)
+    return opts
+
+
+def _equilibration_v2_summary(args, replicas) -> dict:
+    """The run summary's ``equilibration_v2`` block, or None for a classic run."""
+    opts = _v2_options(args)
+    if not opts:
+        return None
+    block = dict(opts)
+    block["lane_init_kinds"] = [str(r.init_kind) for r in replicas]
+    return block
 
 
 def _run_summary(args, Ts, temp_source, model_name, param_names, model_params,
@@ -2088,9 +2215,12 @@ def _run_summary(args, Ts, temp_source, model_name, param_names, model_params,
         "rg_scale": float(args.rg_scale),
         # Independent-initialization provenance (Change 2).
         "initialization_seed_stride": int(INITIALIZATION_SEED_STRIDE),
-        "independent_initialization": True,
+        # Deterministic compact aggregates are identical in every lane they seed.
+        "independent_initialization": not any(
+            r.init_kind == "aggregated-compact" for r in replicas),
         "initialization_seeds": [int(rep.init_seed) for rep in replicas],
-        "initial_states": _initial_states_metadata(replicas, float(args.rg_scale)),
+        "initial_states": _initial_states_metadata(
+            replicas, float(args.rg_scale), include_kind=bool(_v2_options(args))),
         # Representation provenance (Change 1 / Change 9).
         "coordinate_canonicalization_enabled": True,
         "snapshot_coordinate_dtype": "int32",
