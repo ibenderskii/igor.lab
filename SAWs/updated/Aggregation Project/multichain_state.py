@@ -772,6 +772,94 @@ def initialize_aggregated_state(
     return make_state(_canonicalize_all_chains(coords, L), L, track_degrees=track_degrees)
 
 
+def initialize_clustered_state(
+    n_chains: int,
+    chain_length: int,
+    box_size: int,
+    seed: int,
+    cluster_sizes,
+    track_degrees: bool = False,
+    n_try: int = 16,
+    placements_per_walk: int = 64,
+    max_attempts_per_chain: int = 50000,
+) -> MultiChainState:
+    """Separate attach-growth clusters plus free chains (self-check and tests).
+
+    ``cluster_sizes`` lists the number of chains of each cluster (sum <= M); the
+    remaining chains are free singletons.  Every cluster is seeded by a chain at
+    a random position that touches nothing, then grown like
+    :func:`initialize_aggregated_state` but onto its OWN frontier only, and a
+    candidate touching another cluster is rejected, so the clusters stay
+    separate.  Free chains touch nothing either.  The result therefore has
+    exactly ``len(cluster_sizes) + M - sum(cluster_sizes)`` threshold-1 clusters.
+    """
+    M = int(n_chains)
+    N = int(chain_length)
+    L = _check_box_size(box_size)
+    sizes = [int(s) for s in cluster_sizes]
+    if any(s < 1 for s in sizes) or sum(sizes) > M:
+        raise MultiChainStateError(f"bad cluster_sizes {sizes} for M={M}")
+    rng = np.random.RandomState(int(seed) % (2 ** 32))
+    coords = np.zeros((M, N, 3), dtype=np.int64)
+    occ = np.zeros(L ** 3, dtype=bool)
+    group = np.full(L ** 3, -1, dtype=np.int64)
+    nbr = _neighbour_table(L)
+
+    def draw_walk():
+        while True:
+            rotated = generate_saw(N, rng) @ _random_cubic_rotation(rng).T
+            if np.unique(_site_index(rotated, L)).size == N:
+                return rotated
+
+    def place(c, candidate, g):
+        idx = _site_index(candidate, L)
+        coords[c] = candidate
+        occ[idx] = True
+        group[idx] = g
+
+    def place_free(c, g):
+        for _ in range(int(max_attempts_per_chain)):
+            cand = draw_walk() + np.array([rng.randint(L), rng.randint(L), rng.randint(L)])
+            idx = _site_index(cand, L)
+            if not occ[idx].any() and not occ[nbr[idx]].any():
+                place(c, cand, g)
+                return
+        raise PlacementError(f"could not place free chain {c} (M={M}, N={N}, L={L})")
+
+    c = 0
+    for g, size in enumerate(sizes):
+        place_free(c, g)
+        c += 1
+        for _ in range(size - 1):
+            mine = group == g
+            frontier = np.flatnonzero(~occ & mine[nbr].any(axis=1))
+            other = occ & ~mine
+            fx = np.stack([frontier // (L * L), (frontier // L) % L, frontier % L], axis=1)
+            best, best_contacts, n_valid = None, -1, 0
+            for att in range(int(max_attempts_per_chain)):
+                if att % int(placements_per_walk) == 0:
+                    rotated = draw_walk()
+                j = rng.randint(N)
+                cand = rotated + (fx[rng.randint(frontier.size)] - rotated[j])
+                idx = _site_index(cand, L)
+                if occ[idx].any() or other[nbr[idx]].any():
+                    continue
+                n_valid += 1
+                contacts = int(occ[nbr[idx]].sum())
+                if contacts > best_contacts:
+                    best, best_contacts = cand, contacts
+                if n_valid >= int(n_try):
+                    break
+            if best is None:
+                raise PlacementError(f"could not grow cluster {g} (M={M}, N={N}, L={L})")
+            place(c, best, g)
+            c += 1
+    while c < M:
+        place_free(c, -2 - c)
+        c += 1
+    return make_state(_canonicalize_all_chains(coords, L), L, track_degrees=track_degrees)
+
+
 def compact_block_dims(chain_length: int, box_size: int) -> Tuple[int, int, int]:
     """Block (a, b, c), a <= b <= c <= L-1, a*b*c >= N: shortest longest side, then least waste."""
     N = int(chain_length)

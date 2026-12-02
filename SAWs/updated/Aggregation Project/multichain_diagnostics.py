@@ -38,6 +38,11 @@ DEFAULT_MC_DIAG_THRESHOLDS["min_translation_acceptance_rate"] = 0.01
 DEFAULT_MC_DIAG_THRESHOLDS["min_reptation_acceptance_rate"] = 0.01
 DEFAULT_MC_DIAG_THRESHOLDS["min_rotation_acceptance_rate"] = 0.01
 DEFAULT_MC_DIAG_N_BLOCKS = remd.DEFAULT_DIAG_N_BLOCKS
+# Cluster-translation floor (equilibration v2).  Deliberately NOT part of
+# DEFAULT_MC_DIAG_THRESHOLDS: it is added only for runs with cluster moves, so
+# diagnostics of classic runs keep exactly their historical keys.
+CLUSTER_MOVE_THRESHOLD_KEY = "min_cluster_translation_acceptance_rate"
+DEFAULT_CLUSTER_MOVE_ACCEPTANCE_FLOOR = 0.01
 
 # Per-lane per-cycle observables diagnosed (all cycle-spacing 1).  mean_chain_rg
 # is a length and is rescaled by rg_scale; every other observable is a raw count
@@ -103,16 +108,22 @@ def compute_multichain_diagnostics(
     replicas: list, swap_props: np.ndarray, swap_accs: np.ndarray,
     walker_temp_index: np.ndarray, Ts: np.ndarray, *,
     burnin_frac: float, n_blocks: int = DEFAULT_MC_DIAG_N_BLOCKS,
-    thresholds: dict | None = None, rg_scale: float = 1.0,
+    thresholds: dict | None = None, rg_scale: float = 1.0, cluster: bool = False,
 ) -> dict:
     """Assemble per-lane convergence + per-walker mixing diagnostics and warnings.
 
     Lane convergence uses the post-burn-in segment of each lane; walker mixing
     uses the full temperature-index history (burn-in is part of mixing).
+    ``cluster=True`` (runs with cluster translations) adds the per-lane cluster
+    acceptance, its summary minimum, threshold and freezing warning.
     """
     nT = len(replicas)
     Ts = np.asarray(Ts, dtype=float)
     thr = dict(DEFAULT_MC_DIAG_THRESHOLDS)
+    threshold_keys = list(DEFAULT_MC_DIAG_THRESHOLDS)
+    if cluster:
+        thr[CLUSTER_MOVE_THRESHOLD_KEY] = DEFAULT_CLUSTER_MOVE_ACCEPTANCE_FLOOR
+        threshold_keys.append(CLUSTER_MOVE_THRESHOLD_KEY)
     thr.update(thresholds or {})
 
     # --- per-lane convergence -------------------------------------------------
@@ -130,6 +141,8 @@ def compute_multichain_diagnostics(
             "reptation_acceptance_rate": float(rep.reptation_acceptance_rate()),
             "rotation_acceptance_rate": float(rep.rotation_acceptance_rate()),
         }
+        if cluster:
+            entry["cluster_translation_acceptance_rate"] = float(rep.cluster_acceptance_rate())
         for name in DIAGNOSED_OBSERVABLES:
             arr = series[name][s:]
             ac = remd.integrated_autocorr_time(arr)
@@ -202,6 +215,9 @@ def compute_multichain_diagnostics(
         "min_reptation_acceptance_rate": _finite_min(rept_rates),
         "min_rotation_acceptance_rate": _finite_min(rot_rates),
     }
+    if cluster:
+        summary["min_cluster_translation_acceptance_rate"] = _finite_min(
+            [lane["cluster_translation_acceptance_rate"] for lane in lane_conv])
     for name in DIAGNOSED_OBSERVABLES:
         ess = _obs_ess(name)
         drift = _obs_drift(name)
@@ -276,9 +292,16 @@ def compute_multichain_diagnostics(
                   f"acceptance {ro:.4f} < {thr['min_rotation_acceptance_rate']}",
                   float(ro), thr["min_rotation_acceptance_rate"],
                   temperature_index=i, temperature=lane["temperature"])
+        cl = lane.get("cluster_translation_acceptance_rate", float("nan"))
+        if cluster and np.isfinite(cl) and cl < float(thr[CLUSTER_MOVE_THRESHOLD_KEY]):
+            _warn("cluster_translation_freezing",
+                  f"lane T={lane['temperature']:.3g} cluster translation "
+                  f"acceptance {cl:.4f} < {thr[CLUSTER_MOVE_THRESHOLD_KEY]}",
+                  float(cl), thr[CLUSTER_MOVE_THRESHOLD_KEY],
+                  temperature_index=i, temperature=lane["temperature"])
 
     return {
-        "thresholds": {k: thr[k] for k in DEFAULT_MC_DIAG_THRESHOLDS},
+        "thresholds": {k: thr[k] for k in threshold_keys},
         "n_blocks": int(n_blocks),
         "burnin_frac": float(burnin_frac),
         "rg_scale": float(rg_scale),

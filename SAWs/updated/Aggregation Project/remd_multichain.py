@@ -606,8 +606,14 @@ def resolve_sampler_kernel(requested, *, model_name, params, Tref, Tscale, M, N,
                            lambda_intra, lambda_inter, kappa_bend, cooperativity,
                            degree_weights, local_sweeps_per_swap=1,
                            translation_sweeps_per_swap=1, reptation_sweeps_per_swap=1,
-                           rotation_sweeps_per_swap=1, verbose=False):
-    """Return (kernel, info); ``info`` records the choice and the self-check."""
+                           rotation_sweeps_per_swap=1, verbose=False,
+                           cluster_sweeps_per_swap=0, cluster_max_step=1):
+    """Return (kernel, info); ``info`` records the choice and the self-check.
+
+    With cluster moves on, the self-check also runs (and compiles) the compiled
+    cluster block, so a failure there falls back / raises exactly like a failure
+    of the lane sweep.
+    """
     requested = str(requested)
     if requested not in SAMPLER_KERNELS:
         raise ValueError(f"--kernel must be one of {SAMPLER_KERNELS}, got {requested!r}")
@@ -626,11 +632,14 @@ def resolve_sampler_kernel(requested, *, model_name, params, Tref, Tscale, M, N,
     # compiled observables) comes back as a failed check (check["_exception"]
     # holds it); errors from the Python reference sweep propagate.  The check
     # runs once, before any sampling.
+    cluster_kw = ({} if int(cluster_sweeps_per_swap) <= 0 else
+                  dict(n_cluster_sweeps=int(cluster_sweeps_per_swap),
+                       cluster_max_step=int(cluster_max_step)))
     check = mck.selfcheck(
         sys.modules[__name__], model_name, params, Tref, Tscale, int(M), int(N), int(L),
         list(np.asarray(Ts, dtype=float)), lambda_intra, lambda_inter, kappa_bend,
         cooperativity, degree_weights, local_sweeps_per_swap, translation_sweeps_per_swap,
-        reptation_sweeps_per_swap, rotation_sweeps_per_swap)
+        reptation_sweeps_per_swap, rotation_sweeps_per_swap, **cluster_kw)
     exc = check.pop("_exception", None)
     info["selfcheck"] = check
     if not check.get("ok"):
@@ -667,8 +676,14 @@ def mc_sweep(
     cooperativity: str = DEFAULT_COOPERATIVITY,
     degree_weights=DEFAULT_DEGREE_WEIGHTS,
     kernel: str = "python",
+    n_cluster_sweeps: int = 0, cluster_max_step: int = 1,
 ) -> None:
     """Run one lane's local + translation + reptation + rotation proposals in place.
+
+    With ``n_cluster_sweeps`` K > 0 (equilibration v2, opt-in) a block of
+    ``K * n_clusters`` rigid cluster translations (max step ``cluster_max_step``)
+    follows the rotation block; it needs the 7-row counter block.  K = 0 (the
+    default) draws nothing extra, so the historical sweep is unchanged.
 
     For saturating_cooperative_contact under the default ``cooperativity=
     "global"`` rule, the contact contribution is the exact difference
@@ -697,6 +712,12 @@ def mc_sweep(
     """
     # Environment-controlled contact debugging works even without the CLI flag.
     debug_contacts = bool(debug_contacts or mcc.DEBUG_CONTACTS)
+    n_cluster_sweeps = int(n_cluster_sweeps)
+    if n_cluster_sweeps < 0:
+        raise ValueError("n_cluster_sweeps must be >= 0")
+    if n_cluster_sweeps > 0:  # fail before any move, identically for both kernels
+        cluster_max_step = mvs.validate_cluster_max_step(cluster_max_step, state.box_size)
+        mvs.check_cluster_counters(counters)
     b = remd.reduced_bias(model_name, params, float(temperature), Tref, Tscale)
     li = float(lambda_intra)
     lin = float(lambda_inter)
@@ -758,7 +779,8 @@ def mc_sweep(
             state, counters, rng, n_local=int(n_local), n_translation=int(n_translation),
             n_reptation=int(n_reptation), n_rotation=int(n_rotation), path=path, kind=kind,
             b=float(b), kappa=float(kappa), A0=float(A0), q_sat=float(q_sat), n_f=n_f,
-            li=li, lin=lin, cs=float(contact_scale), kb=kb, gtab=gtab, equal_w=equal_w)
+            li=li, lin=lin, cs=float(contact_scale), kb=kb, gtab=gtab, equal_w=equal_w,
+            n_cluster_sweeps=n_cluster_sweeps, cluster_max_step=cluster_max_step)
         return
     if kernel not in ("python", "numba"):
         raise ValueError(f"unresolved sampler kernel {kernel!r}")
@@ -847,6 +869,9 @@ def mc_sweep(
         _attempt(mvs.propose_reptation(state, rng))
     for _ in range(int(n_rotation)):
         _attempt(mvs.propose_chain_rotation(state, rng))
+    if n_cluster_sweeps > 0:
+        mvs.cluster_translation_block(state, counters, rng, n_cluster_sweeps,
+                                      cluster_max_step, debug=debug_contacts)
 
 
 # ---------------------------------------------------------------------------
@@ -925,6 +950,14 @@ class MultiReplica:
         acc = int(c[idx, 3])
         return acc / prop if prop else float("nan")
 
+    def cluster_acceptance_rate(self) -> float:
+        """Accepted / proposed cluster translations (NaN without the cluster row)."""
+        c = np.asarray(self.move_counters, dtype=np.int64)
+        idx = mvs.CLUSTER_MOVE_INDEX
+        if c.shape[0] <= idx or not int(c[idx, 0]):
+            return float("nan")
+        return int(c[idx, 3]) / int(c[idx, 0])
+
 
 # ---------------------------------------------------------------------------
 # Worker (top-level, pickleable under Windows 'spawn')
@@ -939,7 +972,7 @@ def evolve_lane_worker(
     lambda_intra: float, lambda_inter: float, kappa_bend: float, seed: int,
     debug_contacts: bool, cooperativity: str = DEFAULT_COOPERATIVITY,
     degrees: np.ndarray = None, degree_weights=DEFAULT_DEGREE_WEIGHTS,
-    kernel: str = "python",
+    kernel: str = "python", n_cluster_sweeps: int = 0, cluster_max_step: int = 1,
 ) -> Tuple[np.ndarray, Tuple[int, int], np.ndarray, int, np.ndarray, np.ndarray]:
     """Evolve one lane for a cycle without transferring trajectories.
 
@@ -965,7 +998,8 @@ def evolve_lane_worker(
              n_reptation=n_reptation, n_rotation=n_rotation,
              debug_contacts=debug_contacts, kappa_bend=kappa_bend,
              cooperativity=cooperativity, degree_weights=degree_weights,
-             kernel=kernel)
+             kernel=kernel, n_cluster_sweeps=n_cluster_sweeps,
+             cluster_max_step=cluster_max_step)
     return (state.coords_unwrapped, state.counts.as_tuple(), counters,
             int(state.n_bend), state.intra_contacts_by_chain, state.degrees)
 
@@ -1102,6 +1136,7 @@ def run_remd_multichain(
     degree_weights=DEFAULT_DEGREE_WEIGHTS, burnin_frac: float = 0.5,
     kernel: str = "python",
     init_state: str = "dispersed", init_aggregated_above=None, init_states=None,
+    cluster_sweeps_per_swap: int = 0, cluster_max_step: int = 1,
 ) -> Tuple[List[MultiReplica], np.ndarray, np.ndarray, np.ndarray]:
     """Run multi-chain REMD.
 
@@ -1120,6 +1155,11 @@ def run_remd_multichain(
     ``init_state`` / ``init_aggregated_above`` / ``init_states`` choose the
     starting states (see :func:`_build_independent_replicas`); the default
     ``"dispersed"`` is the historical initialization, unchanged.
+
+    ``cluster_sweeps_per_swap`` K > 0 adds K * n_clusters rigid cluster
+    translations per lane and cycle (max step ``cluster_max_step``, see
+    :func:`multichain_moves.cluster_translation_block`) after the rotation block,
+    with a 7-row move-counter block; K = 0 (default) is the historical sampler.
     """
     if seed is None:
         seed = random.SystemRandom().randrange(1, 2 ** 31)
@@ -1144,6 +1184,11 @@ def run_remd_multichain(
     N = int(chain_length)
     L = int(box_size)
     nT = len(Ts)
+    n_cluster_sweeps = int(cluster_sweeps_per_swap)
+    if n_cluster_sweeps < 0:
+        raise ValueError("cluster_sweeps_per_swap must be >= 0")
+    if n_cluster_sweeps > 0:
+        cluster_max_step = mvs.validate_cluster_max_step(cluster_max_step, L)
     # Resolve the sweep kernel ("auto" runs a lockstep self-check; it uses its own
     # RNGs and states, so the run below is unaffected).  The sampled trajectory
     # does not depend on the kernel.
@@ -1154,7 +1199,8 @@ def run_remd_multichain(
         local_sweeps_per_swap=local_sweeps_per_swap,
         translation_sweeps_per_swap=translation_sweeps_per_swap,
         reptation_sweeps_per_swap=reptation_sweeps_per_swap,
-        rotation_sweeps_per_swap=rotation_sweeps_per_swap, verbose=verbose)
+        rotation_sweeps_per_swap=rotation_sweeps_per_swap, verbose=verbose,
+        cluster_sweeps_per_swap=n_cluster_sweeps, cluster_max_step=cluster_max_step)
     LAST_SAMPLER_INFO.clear()
     LAST_SAMPLER_INFO.update(kernel_info)
     n_local = int(local_sweeps_per_swap) * M * N
@@ -1175,7 +1221,7 @@ def run_remd_multichain(
             Ts, M, N, L, base_seed, cluster_contact_threshold,
             track_degrees=track_degrees, init_state=init_state,
             init_aggregated_above=init_aggregated_above, init_states=init_states,
-            executor=executor)
+            cluster_counters=n_cluster_sweeps > 0, executor=executor)
         # Coordination accumulators use exactly compute_statistics' burn-in index.
         coord_start = obs._post_burnin(n_cycles, burnin_frac)
         for rep in replicas:
@@ -1204,7 +1250,8 @@ def run_remd_multichain(
                         model_name, params, Tref, Tscale,
                         lambda_intra, lambda_inter, kappa_bend,
                         _lane_seed(base_seed, cycle, k), debug_contacts,
-                        cooperativity, replicas[k].state.degrees, degree_weights, kernel)
+                        cooperativity, replicas[k].state.degrees, degree_weights, kernel,
+                        n_cluster_sweeps, cluster_max_step)
                     for k in range(nT)]
                 for k, fut in enumerate(futures):
                     (coords, counts_tuple, counters, n_bend, intra_by_chain,
@@ -1228,7 +1275,9 @@ def run_remd_multichain(
                              n_reptation=n_reptation, n_rotation=n_rotation,
                              debug_contacts=debug_contacts, kappa_bend=kappa_bend,
                              cooperativity=cooperativity,
-                             degree_weights=degree_weights, kernel=kernel)
+                             degree_weights=degree_weights, kernel=kernel,
+                             n_cluster_sweeps=n_cluster_sweeps,
+                             cluster_max_step=cluster_max_step)
 
             # Even/odd adjacent swaps (temperatures fixed to lanes).  The actual
             # production swap operation is attempt_swap; the deterministic
@@ -1759,6 +1808,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     eq.add_argument("--init-aggregated-above", type=float, default=None,
                     dest="init_aggregated_above",
                     help="temperature threshold for --init-state mixed (inside the ladder)")
+    eq.add_argument(
+        "--cluster-sweeps-per-swap", type=int, default=0, dest="cluster_sweeps_per_swap",
+        help="K > 0 enables rigid cluster translations: after the rotation block, "
+             "K * n_clusters attempts per lane and cycle, each translating one uniformly "
+             "chosen threshold-1 cluster (chains linked by interchain contacts) by a "
+             "random displacement; moves that overlap or touch another chain are "
+             "rejected, the rest are accepted (no energy change). 0 = off")
+    eq.add_argument(
+        "--cluster-max-step", type=int, default=1, dest="cluster_max_step",
+        help="cluster displacement: 1 = the six unit lattice vectors; D >= 2 = uniform "
+             "in [-D, D]^3 without 0 (requires D <= (L-1)//2)")
     return ap
 
 
@@ -1805,6 +1865,12 @@ def _validate_cli(args) -> None:
         raise ValueError("--diagnostic-trajectories requires --diagnostics")
     if args.configuration_path is not None and not args.save_configurations:
         raise ValueError("--configuration-path requires --save-configurations")
+    if args.cluster_sweeps_per_swap < 0:
+        raise ValueError("--cluster-sweeps-per-swap must be >= 0")
+    if args.cluster_max_step != 1 and args.cluster_sweeps_per_swap == 0:
+        raise ValueError("--cluster-max-step requires --cluster-sweeps-per-swap > 0")
+    if args.cluster_sweeps_per_swap > 0:
+        mvs.validate_cluster_max_step(args.cluster_max_step, args.box_size)
 
 
 # ---------------------------------------------------------------------------
@@ -1930,7 +1996,9 @@ def main(argv=None) -> None:
             snapshot_writer=snapshot_writer, snapshot_stride=args.snapshot_stride,
             degree_weights=degree_weights, burnin_frac=args.burnin_frac,
             kernel=args.kernel, init_state=args.init_state,
-            init_aggregated_above=args.init_aggregated_above)
+            init_aggregated_above=args.init_aggregated_above,
+            cluster_sweeps_per_swap=args.cluster_sweeps_per_swap,
+            cluster_max_step=args.cluster_max_step)
         if snapshot_writer is not None:
             snapshot_writer.update_metadata({
                 "end_time": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())})
@@ -1959,12 +2027,17 @@ def main(argv=None) -> None:
         cooperativity=cooperativity, degree_weights=degree_weights)
     if _v2_options(args):  # additive v2 provenance, absent from classic runs
         dist["lane_init_kinds"] = np.array([str(r.init_kind) for r in replicas])
+    if _cluster_moves_on(args):
+        dist["cluster_sweeps_per_swap"] = int(args.cluster_sweeps_per_swap)
+        dist["cluster_max_step"] = int(args.cluster_max_step)
+    move_names = (tuple(mvs.MOVE_TYPES) + (mvs.CLUSTER_MOVE_NAME,)
+                  if _cluster_moves_on(args) else mvs.MOVE_TYPES)
 
     out_files = {
         "results_csv": mcio.save_results_csv(results, args.out_prefix),
         "swap_rates_csv": mcio.save_swap_csv(swap_props, swap_accs, Ts, args.out_prefix),
         "move_acceptance_csv": mcio.save_move_acceptance_csv(
-            [r.move_counters for r in replicas], mvs.MOVE_TYPES, Ts, args.out_prefix),
+            [r.move_counters for r in replicas], move_names, Ts, args.out_prefix),
         "distributions_npz": mcio.save_distributions_npz(dist, args.out_prefix),
     }
     if configuration_path is not None:
@@ -1977,7 +2050,8 @@ def main(argv=None) -> None:
     if args.diagnostics:
         diagnostics = mcd.compute_multichain_diagnostics(
             replicas, swap_props, swap_accs, walker_hist, Ts,
-            burnin_frac=args.burnin_frac, rg_scale=args.rg_scale)
+            burnin_frac=args.burnin_frac, rg_scale=args.rg_scale,
+            **({"cluster": True} if _cluster_moves_on(args) else {}))
         diag_files = mcd.save_all_diagnostics(
             diagnostics, replicas, walker_hist, Ts, out_prefix=args.out_prefix,
             burnin_frac=args.burnin_frac, rg_scale=args.rg_scale,
@@ -2080,6 +2154,8 @@ def _snapshot_metadata(args, Ts, model_name, param_names, model_params, Tref,
         _A0, _q_sat = remd.validated_saturating_params(model_params)
         meta["A0"] = float(_A0)
         meta["q_sat"] = float(_q_sat)
+    for key, value in _v2_options(args).items():  # equilibration v2, only when on
+        meta[key] = value
     return meta
 
 
@@ -2119,7 +2195,14 @@ def _v2_options(args) -> dict:
         opts["init_state"] = str(args.init_state)
     if getattr(args, "init_aggregated_above", None) is not None:
         opts["init_aggregated_above"] = float(args.init_aggregated_above)
+    if int(getattr(args, "cluster_sweeps_per_swap", 0)) > 0:
+        opts["cluster_sweeps_per_swap"] = int(args.cluster_sweeps_per_swap)
+        opts["cluster_max_step"] = int(args.cluster_max_step)
     return opts
+
+
+def _cluster_moves_on(args) -> bool:
+    return int(getattr(args, "cluster_sweeps_per_swap", 0)) > 0
 
 
 def _equilibration_v2_summary(args, replicas) -> dict:
@@ -2129,6 +2212,13 @@ def _equilibration_v2_summary(args, replicas) -> dict:
         return None
     block = dict(opts)
     block["lane_init_kinds"] = [str(r.init_kind) for r in replicas]
+    if _cluster_moves_on(args):
+        block["cluster_translation_acceptance_rates"] = [
+            r.cluster_acceptance_rate() for r in replicas]
+        block["cluster_move_counter_columns"] = {
+            "proposed": "attempts", "geometrically_valid": "no overlap with a non-member",
+            "state_changing": "= geometrically_valid",
+            "metropolis_accepted": "no new contact with a non-member (acceptance 1)"}
     return block
 
 
