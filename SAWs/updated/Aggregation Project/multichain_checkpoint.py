@@ -147,6 +147,11 @@ def write_npz_atomic(path: str, items: Iterable[Tuple[str, object]]) -> str:
                         np.lib.format.write_array(member, arr, allow_pickle=False)
             fh.flush()
             os.fsync(fh.fileno())
+        # mkstemp creates the file owner-only (0600); give it the usual umask-based
+        # mode so group-shared run directories stay readable, like the other outputs.
+        mask = os.umask(0)
+        os.umask(mask)
+        os.chmod(tmp, 0o666 & ~mask)
         os.replace(tmp, path)
         tmp = None
     finally:
@@ -159,6 +164,12 @@ def load_npz(path: str) -> Dict[str, np.ndarray]:
     """Every array of an npz, copied into memory (the file is closed on return)."""
     with np.load(path, allow_pickle=False) as z:
         return {k: np.array(z[k]) for k in z.files}
+
+
+def read_npz_key(path: str, key: str) -> np.ndarray:
+    """One array of an npz (only that member is read; the file is closed on return)."""
+    with np.load(path, allow_pickle=False) as z:
+        return np.array(z[key])
 
 
 def _scalar(data: dict, key: str, kind=int):

@@ -81,6 +81,14 @@ Recorded for every model; the `S` quantities only for local-rule runs. The
 post-burn-in window starts at `floor(n_cycles * burnin_frac)`, the same index as
 the results CSV (`--burnin-frac`, default 0.5).
 
+With `--observable-stride k > 1` (equilibration v2), observables are recorded only
+on cycles 0, k, 2k, ...  The per-cycle arrays below then hold one row per
+**record**, not per cycle: `coord_degree_hist` is `(nT, ceil(n_cycles/k), 7)` and
+`n_bends` is `(nT, n_records)`. `coord_n_post_cycles` counts post-burn-in
+records. The window starts at record `s = floor(n_records * burnin_frac)`, which is
+cycle `coord_post_burnin_start_cycle = s*k`. Index the per-record arrays with
+`coord_post_burnin_start_record = s`, never with the cycle index.
+
 | output | key / column / dataset | shape, dtype | definition |
 |---|---|---|---|
 | NPZ | `coord_degree_values` | (7,) int64 | k = 0..6 |

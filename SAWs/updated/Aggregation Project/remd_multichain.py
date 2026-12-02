@@ -1469,15 +1469,30 @@ def run_remd_multichain(
             # --n-cycles changed: the window moved.  Exact if nothing of the new
             # window has been sampled yet (reset the sums); otherwise keep the
             # window already being accumulated and say so.
-            if start_cycle <= coord_start:
+            old = int(resume["coord_start_cycle"])
+            if start_cycle <= coord_start or old >= start_cycle:
+                # Nothing of the new window was sampled yet, or nothing has been
+                # accumulated at all: start the sums afresh.
                 for rep in replicas:
                     rep.coord_joint = np.zeros((7, 7), dtype=np.int64)
                     rep.coord_k_intra_by_position = np.zeros(N, dtype=np.int64)
                     rep.coord_k_inter_by_position = np.zeros(N, dtype=np.int64)
                     rep.coord_n_post = 0
+                if coord_start < start_cycle:
+                    # The new window began before the checkpoint, which never
+                    # accumulated it: the earliest cycle still available is the first
+                    # recorded cycle >= start_cycle.
+                    window_exact = False
+                    later = -(-start_cycle // obs_stride) * obs_stride
+                    warnings.warn(
+                        f"--n-cycles changed on resume: the coordination post-burn-in "
+                        f"window should start at cycle {coord_start}, but the checkpoint "
+                        f"(cycle {start_cycle}) has not accumulated it; it starts at cycle "
+                        f"{later} instead.  Only the coord_* NPZ keys are affected.",
+                        RuntimeWarning, stacklevel=2)
+                    coord_start = later
             else:
                 window_exact = False
-                old = int(resume["coord_start_cycle"])
                 warnings.warn(
                     f"--n-cycles changed on resume: the coordination post-burn-in window "
                     f"would start at cycle {coord_start}, but the checkpoint (cycle "
@@ -1501,6 +1516,9 @@ def run_remd_multichain(
         walker_lane_history = np.empty((n_cycles, nT), dtype=np.int32)
         if resume is not None:
             walker_lane_history[:start_cycle] = resume["walker_lane_history"]
+            # Everything was copied out: free the loaded arrays (they can be GBs)
+            # for the rest of the run, including the caller's reference.
+            resume.clear()
 
         save_configurations = snapshot_writer is not None
         report_every = max(1, n_cycles // 10)
@@ -2159,6 +2177,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     eq.add_argument(
         "--allow-code-change", action="store_true", dest="allow_code_change",
         help="--resume even though the sampler source changed since the checkpoint")
+    eq.add_argument(
+        "--print-fingerprint", action="store_true", dest="print_fingerprint",
+        help="print the run's argument fingerprint (the 'fingerprint' key of its "
+             "checkpoint and final state) and exit without sampling")
     return ap
 
 
@@ -2324,8 +2346,26 @@ def main(argv=None) -> int:
     Path(args.out_prefix).parent.mkdir(parents=True, exist_ok=True)
 
     # Equilibration v2: warm start, resume, checkpoint writer, wall-time budget.
+    checkpoint_path = f"{args.out_prefix}_checkpoint.npz"
+    final_state_path = f"{args.out_prefix}_final_state.npz"
+    resume_payload = mcp.load_npz(_require_checkpoint(checkpoint_path)) if args.resume else None
     init_states, init_from_sha = None, None
-    if args.init_from is not None:
+    stored = None  # configuration recorded by this prefix's run, when it matters
+    if args.init_from is not None and resume_payload is not None:
+        stored = _stored_config(resume_payload)
+    elif args.init_from is not None and args.print_fingerprint \
+            and os.path.isfile(checkpoint_path):
+        stored = _stored_config(
+            {"config_json": mcp.read_npz_key(checkpoint_path, "config_json")})
+    if stored is not None:
+        # The lanes come from the checkpoint; the warm-start source is not reread
+        # (it may have moved or changed since).  Its recorded hash enters the
+        # fingerprint; a different --init-from path still makes it differ.
+        init_from_sha = (stored.get("init_from_sha256")
+                         if stored.get("init_from") == args.init_from else None)
+    elif args.init_from is not None and args.print_fingerprint:
+        init_from_sha = mcp.file_sha256(args.init_from)
+    elif args.init_from is not None:
         init_from_sha = mcp.file_sha256(args.init_from)
         saved_Ts, saved_coords = mcp.read_lane_states(args.init_from, M, N, L)
         lane_map = mcp.nearest_lane_map(saved_Ts, Ts)
@@ -2334,11 +2374,11 @@ def main(argv=None) -> int:
     fp_config = _fingerprint_config(args, Ts, model_name, model_params, Tref, Tscale,
                                     kappa_bend, cooperativity, degree_weights, init_from_sha)
     fingerprint = mcp.fingerprint(fp_config)
-    checkpoint_path = f"{args.out_prefix}_checkpoint.npz"
-    final_state_path = f"{args.out_prefix}_final_state.npz"
-    resume_payload = None
-    if args.resume:
-        resume_payload = _load_resume_checkpoint(checkpoint_path, fp_config, fingerprint, args)
+    if args.print_fingerprint:
+        print(fingerprint)
+        return 0
+    if resume_payload is not None:
+        _check_resume_checkpoint(resume_payload, checkpoint_path, fp_config, fingerprint, args)
         print(f"Resuming {checkpoint_path} at cycle {int(resume_payload['next_cycle'])} "
               f"of {args.n_cycles}")
     checkpoint_writer = None
@@ -2441,8 +2481,12 @@ def main(argv=None) -> int:
         dist["cluster_sweeps_per_swap"] = int(args.cluster_sweeps_per_swap)
         dist["cluster_max_step"] = int(args.cluster_max_step)
     if args.observable_stride != 1:
+        # Per-cycle arrays (coord_degree_hist, n_bends, ...) are then per RECORD
+        # (cycles 0, k, 2k, ...); the window's record index is start_cycle // k.
         dist["observable_stride"] = int(args.observable_stride)
-    move_names =(tuple(mvs.MOVE_TYPES) + (mvs.CLUSTER_MOVE_NAME,)
+        dist["coord_post_burnin_start_record"] = (
+            dist["coord_post_burnin_start_cycle"] // int(args.observable_stride))
+    move_names = (tuple(mvs.MOVE_TYPES) + (mvs.CLUSTER_MOVE_NAME,)
                   if _cluster_moves_on(args) else mvs.MOVE_TYPES)
 
     out_files = {
@@ -2489,6 +2533,9 @@ def main(argv=None) -> int:
     # Implementation provenance (kernel, self-check); the data do not depend on it.
     run_summary["sampler_implementation"] = dict(LAST_SAMPLER_INFO)
     v2_block = _equilibration_v2_summary(args, replicas)
+    if v2_block is None and run_info["resumed_from"] is not None:
+        # A resumed run always records it (and an inexact window), flags or not.
+        v2_block = {"lane_init_kinds": [str(r.init_kind) for r in replicas]}
     if v2_block is not None:
         v2_block["final_state_npz"] = final_state_path
         if checkpoint_writer is not None:
@@ -2680,18 +2727,28 @@ def _fingerprint_config(args, Ts, model_name, model_params, Tref, Tscale, kappa_
     }
 
 
-def _load_resume_checkpoint(path: str, config: dict, fingerprint: str, args) -> dict:
-    """Load ``path`` and refuse it unless it belongs to exactly this run."""
+def _require_checkpoint(path: str) -> str:
     if not os.path.isfile(path):
         raise mcp.CheckpointError(f"--resume: no checkpoint {path} (run without --resume "
                                   f"to start, with --checkpoint-every to write one)")
-    ck = mcp.load_npz(path)
+    return path
+
+
+def _stored_config(ck: dict) -> dict:
+    try:
+        return json.loads(str(ck["config_json"][()]))
+    except (KeyError, ValueError) as exc:
+        raise mcp.CheckpointError(f"checkpoint has no readable run configuration ({exc})")
+
+
+def _check_resume_checkpoint(ck: dict, path: str, config: dict, fingerprint: str, args) -> dict:
+    """Refuse the loaded checkpoint ``ck`` unless it belongs to exactly this run."""
     kind = str(ck.get("kind", np.array(""))[()])
     if kind != mcp.CHECKPOINT_KIND or int(ck["format_version"]) != mcp.CHECKPOINT_FORMAT_VERSION:
         raise mcp.CheckpointError(f"{path}: not a format-{mcp.CHECKPOINT_FORMAT_VERSION} "
                                   f"multichain checkpoint")
     if str(ck["fingerprint"][()]) != fingerprint:
-        stored = json.loads(str(ck["config_json"][()]))
+        stored = _stored_config(ck)
         diffs = "\n  ".join(mcp.config_differences(stored, config))
         raise mcp.CheckpointError(
             f"--resume: {path} was written by a run with different arguments:\n  {diffs}\n"
@@ -2810,9 +2867,10 @@ def _run_summary(args, Ts, temp_source, model_name, param_names, model_params,
         "rg_scale": float(args.rg_scale),
         # Independent-initialization provenance (Change 2).
         "initialization_seed_stride": int(INITIALIZATION_SEED_STRIDE),
-        # Deterministic compact aggregates are identical in every lane they seed.
+        # Deterministic compact aggregates are identical in every lane they seed, and
+        # --init-from lanes come from one earlier run (several may share a state).
         "independent_initialization": not any(
-            r.init_kind == "aggregated-compact" for r in replicas),
+            r.init_kind in ("aggregated-compact", "init_from") for r in replicas),
         "initialization_seeds": [int(rep.init_seed) for rep in replicas],
         "initial_states": _initial_states_metadata(
             replicas, float(args.rg_scale), include_kind=bool(_v2_options(args))),

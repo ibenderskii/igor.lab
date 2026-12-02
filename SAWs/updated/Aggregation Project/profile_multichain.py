@@ -101,10 +101,15 @@ def main(argv=None) -> int:
             saved = z["coords"].copy()
         assert saved.shape == (args.nT, args.M, args.N, 3), saved.shape
         stride = rm.INITIALIZATION_SEED_STRIDE
+        orig_dispersed = mcs.initialize_dispersed_state
 
-        def from_npz(M, N, L, seed, track_degrees=False, **_):
-            return mcs.make_state(saved[(int(seed) - args.seed) // stride], L,
-                                  track_degrees=track_degrees)
+        def from_npz(M, N, L, seed, track_degrees=False, **kw):
+            # Only this run's lane seeds map to saved states; anything else (e.g.
+            # the kernel self-check's own state) keeps the original initializer.
+            lane, rem = divmod(int(seed) - args.seed, stride)
+            if rem or not 0 <= lane < len(saved):
+                return orig_dispersed(M, N, L, seed=seed, track_degrees=track_degrees, **kw)
+            return mcs.make_state(saved[lane], L, track_degrees=track_degrees)
         rm.mcs.initialize_dispersed_state = from_npz
 
     stamps = []

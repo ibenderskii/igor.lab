@@ -137,7 +137,7 @@ def test_cli_stride_keys_only_when_on():
     assert "sample_spacing_cycles" not in d0 and "sample_spacing_cycles" not in d1
     assert "equilibration_v2" not in s1 and k0 == k1
     assert d3["sample_spacing_cycles"] == 3 and s3["equilibration_v2"]["observable_stride"] == 3
-    assert k3 - k0 == {"observable_stride"}
+    assert k3 - k0 == {"observable_stride", "coord_post_burnin_start_record"}
 
 
 if __name__ == "__main__":

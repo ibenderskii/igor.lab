@@ -68,6 +68,19 @@ def test_compact_valid_and_deterministic():
         assert np.array_equal(s.coords_unwrapped, again.coords_unwrapped)
 
 
+def test_attach_growth_gives_up_instead_of_hanging():
+    # every 27-bead walk overlaps its own image in a 3-box: must raise, not loop forever
+    for build in (lambda: mcs.initialize_aggregated_state(1, 27, 3, seed=0,
+                                                          max_attempts_per_chain=50),
+                  lambda: mcs.initialize_clustered_state(1, 27, 3, 0, [1],
+                                                         max_attempts_per_chain=50)):
+        try:
+            build()
+        except mcs.PlacementError:
+            continue
+        raise AssertionError("impossible aggregated placement did not raise")
+
+
 def test_compact_refusals():
     for (M, N, L) in ((5, 8, 5), (40, 8, 6)):  # touches its image / too many blocks
         try:

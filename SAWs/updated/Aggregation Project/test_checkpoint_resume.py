@@ -218,6 +218,39 @@ def test_extension_into_old_window_warns():
         assert v2["coord_window_exact"] is False and v2["resumed_from_cycle"] == 10
 
 
+def test_resume_does_not_need_the_init_from_source():
+    with tempfile.TemporaryDirectory() as tmp:
+        src, b = os.path.join(tmp, "src"), os.path.join(tmp, "b")
+        _ok(_run(src, "--n-cycles", "4", "--kernel", "python"))
+        common = ["--n-cycles", "8", "--kernel", "python", "--checkpoint-every", "2",
+                  "--init-from", src + "_final_state.npz"]
+        _ok(_run(b, *common, "--stop-at-cycle", "4"), code=3)
+        # The warm-start source changes (e.g. its run is extended) after the start.
+        _ok(_run(src, "--n-cycles", "6", "--kernel", "python"))
+        _ok(_run(b, *common, "--resume"))
+        with open(b + "_run_summary.json") as fh:
+            summ = json.load(fh)
+        assert summ["independent_initialization"] is False  # lanes come from one run
+        res = _ok(_run(b, *common, "--print-fingerprint"))
+        with np.load(b + "_final_state.npz") as z:
+            assert res.stdout.strip().splitlines()[-1] == str(z["fingerprint"][()])
+
+
+def test_shrinking_n_cycles_before_any_accumulation():
+    with tempfile.TemporaryDirectory() as tmp:
+        p = os.path.join(tmp, "s")
+        common = ["--kernel", "python", "--checkpoint-every", "2"]
+        _ok(_run(p, "--n-cycles", "20", "--stop-at-cycle", "4", *common), code=3)  # window 10
+        res = _ok(_run(p, "--n-cycles", "6", "--resume", *common))   # wants 3, only 4.. left
+        assert "post-burn-in" in res.stderr
+        with np.load(p + "_distributions.npz") as z:
+            assert z["coord_post_burnin_start_cycle"].tolist() == [4] * 4
+            assert z["coord_n_post_cycles"].tolist() == [2] * 4      # cycles 4 and 5
+            assert np.isfinite(z["coord_P_degree"]).all()
+        with open(p + "_run_summary.json") as fh:
+            assert json.load(fh)["equilibration_v2"]["coord_window_exact"] is False
+
+
 def test_report_tools_read_checkpoints():
     import equil_v2_report as rep
     with tempfile.TemporaryDirectory() as tmp:

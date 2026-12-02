@@ -764,10 +764,15 @@ def initialize_aggregated_state(
     centre = np.array([L // 2, L // 2, L // 2], dtype=np.int64)
 
     def draw_walk():
-        while True:  # a walk longer than the box may overlap its own image
+        # A walk longer than the box may overlap its own periodic image: redraw,
+        # but give up (like the dispersed initializer) instead of looping forever.
+        for _ in range(int(max_attempts_per_chain)):
             rotated = generate_saw(N, rng) @ _random_cubic_rotation(rng).T
             if np.unique(_site_index(rotated, L)).size == N:
                 return rotated
+        raise PlacementError(
+            f"no self-avoiding walk of N={N} fits the L={L} torus without overlapping "
+            f"its own periodic image")
 
     rotated = draw_walk()
     coords[0] = rotated + (centre - np.round(rotated.mean(axis=0)).astype(np.int64))
@@ -836,10 +841,15 @@ def initialize_clustered_state(
     nbr = _neighbour_table(L)
 
     def draw_walk():
-        while True:
+        # A walk longer than the box may overlap its own periodic image: redraw,
+        # but give up (like the dispersed initializer) instead of looping forever.
+        for _ in range(int(max_attempts_per_chain)):
             rotated = generate_saw(N, rng) @ _random_cubic_rotation(rng).T
             if np.unique(_site_index(rotated, L)).size == N:
                 return rotated
+        raise PlacementError(
+            f"no self-avoiding walk of N={N} fits the L={L} torus without overlapping "
+            f"its own periodic image")
 
     def place(c, candidate, g):
         idx = _site_index(candidate, L)
