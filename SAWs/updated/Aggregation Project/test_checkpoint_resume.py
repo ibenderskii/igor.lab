@@ -261,6 +261,9 @@ def test_report_tools_read_checkpoints():
         ck_a = mcp.load_npz(a + "_checkpoint.npz")
         out = rep.progress(ck_a)
         assert out["cycles_done"] == 12 and out["round_trips"] >= 0
+        half = dict(ck_a, next_cycle=np.int64(6), swap_props=ck_a["swap_props"] // 2,
+                    swap_accs=ck_a["swap_accs"] // 2)
+        assert rep.progress(ck_a, half)["round_trips"] <= out["round_trips"]  # windowed
         rows = rep.hysteresis(ck_a, mcp.load_npz(b + "_checkpoint.npz"), burnin_frac=0.5)
         assert len(rows) == 4 and all("z_fmax" in r for r in rows)
         assert rep.main(["progress", a + "_checkpoint.npz", "--burnin-frac", "0.5"]) == 0

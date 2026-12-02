@@ -43,7 +43,8 @@ def _assert_one_cluster(state, L):
 
 
 def test_attach_growth_valid_and_seeded():
-    for (M, N, L) in ((1, 5, 4), (3, 4, 6), (6, 8, 10), (16, 96, 29), (32, 96, 37)):
+    for (M, N, L) in ((1, 5, 4), (3, 4, 6), (6, 8, 10), (16, 96, 29), (32, 96, 37),
+                      (64, 96, 47)):
         s = mcs.initialize_aggregated_state(M, N, L, seed=11, track_degrees=True)
         _assert_one_cluster(s, L)
         same = mcs.initialize_aggregated_state(M, N, L, seed=11, track_degrees=True)

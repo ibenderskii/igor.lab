@@ -51,7 +51,12 @@ def progress(ck, earlier=None, burnin_frac=0.6):
     nT = Ts.size
     done = int(ck["next_cycle"])
     wh = np.asarray(ck["walker_lane_history"])
-    walkers = [remd.analyze_walker_trajectory(wh[:, w], nT) for w in range(nT)]
+    start = 0 if earlier is None else int(earlier["next_cycle"])
+    if not 0 <= start < done:
+        raise SystemExit(f"earlier checkpoint (cycle {start}) is not before this one ({done})")
+    # Round trips and coverage over the window [start, done): the whole run, or the
+    # cycles since the earlier checkpoint (e.g. the second half of a pilot).
+    walkers = [remd.analyze_walker_trajectory(wh[start:, w], nT) for w in range(nT)]
     trips = int(sum(w["n_round_trips_low"] for w in walkers))
     cover = [float(w["fraction_visited"]) for w in walkers]
     props = np.asarray(ck["swap_props"], dtype=float)
@@ -60,12 +65,12 @@ def progress(ck, earlier=None, burnin_frac=0.6):
     if earlier is not None:
         props = props - np.asarray(earlier["swap_props"], dtype=float)
         accs = accs - np.asarray(earlier["swap_accs"], dtype=float)
-        label = f"cycles {int(earlier['next_cycle'])}-{done}"
+        label = f"cycles {start}-{done}"
     with np.errstate(invalid="ignore", divide="ignore"):
         rates = accs / props
     print(f"cycles done {done} (of {int(ck['n_cycles_at_write'])} planned), "
           f"{nT} lanes, observable stride {int(ck['observable_stride'])}")
-    print(f"round trips (low->high->low, all walkers) {trips}; walker temperature coverage "
+    print(f"round trips (low->high->low, all walkers, {label}) {trips}; walker temperature coverage "
           f"min {min(cover):.2f} median {float(np.median(cover)):.2f}")
     print(f"swap rates ({label}): min {np.nanmin(rates):.3f} at pair "
           f"{int(np.nanargmin(rates))} ({Ts[int(np.nanargmin(rates))]:.4g}-"
