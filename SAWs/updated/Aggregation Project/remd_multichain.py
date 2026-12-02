@@ -922,6 +922,8 @@ class MultiReplica:
     # Initial-state kind (equilibration v2): "dispersed", "aggregated",
     # "aggregated-compact" or "init_from"; reported only when not all dispersed.
     init_kind: str = "dispersed"
+    # Cycles between recorded observables (--observable-stride; 1 = every cycle).
+    obs_stride: int = 1
 
     def local_acceptance_rate(self) -> float:
         c = np.asarray(self.move_counters, dtype=np.int64)
@@ -973,20 +975,23 @@ def evolve_lane_worker(
     debug_contacts: bool, cooperativity: str = DEFAULT_COOPERATIVITY,
     degrees: np.ndarray = None, degree_weights=DEFAULT_DEGREE_WEIGHTS,
     kernel: str = "python", n_cluster_sweeps: int = 0, cluster_max_step: int = 1,
+    obs_spec=None,
 ) -> Tuple[np.ndarray, Tuple[int, int], np.ndarray, int, np.ndarray, np.ndarray]:
     """Evolve one lane for a cycle without transferring trajectories.
 
-    The occupancy map is rebuilt from coordinates inside the worker, so only the
-    bounded coordinate array, the two cached counts, the cached bend count, the
-    per-chain intrachain cache, the optional per-bead degree cache, and the small
-    move-counter block cross the process boundary (no growing trajectory lists,
-    no shared mutable occupancy).  These caches are carried exactly like the
-    aggregate counts so serial and multiprocessing runs stay bit-identical.
+    Only the bounded coordinate array, the two cached counts, the cached bend
+    count, the per-chain intrachain cache, the optional per-bead degree cache, and
+    the small move-counter block cross the process boundary (no growing trajectory
+    lists, no shared mutable occupancy; the occupancy map is rebuilt lazily from
+    the coordinates only if the Python kernel needs it).  These caches are carried
+    exactly like the aggregate counts so serial and multiprocessing runs stay
+    bit-identical.  With ``obs_spec`` (the arguments of
+    :func:`_lane_structural_observables` after the state) the lane's state-only
+    observables are computed here, in parallel, and appended to the result.
     """
     coords = np.asarray(coords_unwrapped, dtype=np.int64).copy()
-    site_owner = mcs.build_site_owner(coords, box_size)
     state = MultiChainState(
-        coords_unwrapped=coords, site_owner=site_owner,
+        coords_unwrapped=coords, site_owner=None,
         counts=ContactCounts.from_tuple(counts_tuple), box_size=int(box_size),
         n_bend=int(n_bend),
         intra_contacts_by_chain=np.asarray(intra_by_chain, dtype=np.int64).copy(),
@@ -1000,8 +1005,59 @@ def evolve_lane_worker(
              cooperativity=cooperativity, degree_weights=degree_weights,
              kernel=kernel, n_cluster_sweeps=n_cluster_sweeps,
              cluster_max_step=cluster_max_step)
-    return (state.coords_unwrapped, state.counts.as_tuple(), counters,
-            int(state.n_bend), state.intra_contacts_by_chain, state.degrees)
+    out = (state.coords_unwrapped, state.counts.as_tuple(), counters,
+           int(state.n_bend), state.intra_contacts_by_chain, state.degrees)
+    if obs_spec is None:
+        return out
+    return out + (_lane_structural_observables(state, *obs_spec),)
+
+
+# Keys of obs.cycle_observables that the cycle loop records.
+_RECORDED_CYC_KEYS = (
+    "m_intra", "m_inter", "m_total", "f_inter", "mean_chain_rg_lattice",
+    "mean_chain_rg2_lattice", "per_chain_rg_lattice", "std_chain_rg_lattice",
+    "largest_cluster_size", "largest_cluster_fraction", "n_clusters",
+    "dc_lattice", "dc_over_L")
+
+
+def _lane_structural_observables(state: MultiChainState, cluster_contact_threshold: int,
+                                 kernel: str, track_degrees: bool, coop_q_sat: float,
+                                 degree_weights):
+    """Every recorded per-cycle observable that is a pure function of the STATE.
+
+    Returns ``(cyc, coord, S)``: the recorded :func:`obs.cycle_observables` keys,
+    the :func:`obs.split_degree_summary` of the per-bead degrees (cached for
+    local-rule runs, else one oracle pass -- compiled when ``kernel`` is numba),
+    and the local cooperative sum S (local-rule runs; else None).  Nothing here
+    depends on the lane temperature, so the bundle is computed right after the
+    lane sweep (in a worker when running in parallel) and travels with its state
+    through the swaps; the main process adds the temperature-dependent terms.
+    """
+    mck = _kernel_module() if kernel == "numba" else None
+    cyc = obs.cycle_observables(
+        state, cluster_contact_threshold,
+        pair_counts=(mck.interchain_pair_counts(state) if mck is not None else None))
+    degrees = (state.degrees if state.degrees is not None
+               else (mck.contact_degrees_split(state) if mck is not None
+                     else mcc.contact_degrees_split(state)))
+    coord = obs.split_degree_summary(degrees, state.n_chains, state.chain_length)
+    S = (mcc.cooperative_sum_from_joint(coord["joint"], coop_q_sat, degree_weights)
+         if track_degrees else None)
+    return {k: cyc[k] for k in _RECORDED_CYC_KEYS}, coord, S
+
+
+def coord_window_start(n_cycles: int, burnin_frac: float, stride: int = 1) -> int:
+    """First cycle of the post-burn-in window shared by every consumer.
+
+    With observables recorded every ``stride`` cycles there are
+    ``ceil(n_cycles / stride)`` records; compute_statistics, the bend fraction
+    and the diagnostics drop the first ``s = floor(n_records * burnin_frac)``,
+    i.e. the cycles before ``s * stride``.  For stride 1 this is
+    ``floor(n_cycles * burnin_frac)``, the historical value.
+    """
+    k = int(stride)
+    n_records = -(-int(n_cycles) // k)
+    return obs._post_burnin(n_records, burnin_frac) * k
 
 
 def _lane_seed(base_seed: int, cycle: int, lane: int) -> int:
@@ -1137,6 +1193,7 @@ def run_remd_multichain(
     kernel: str = "python",
     init_state: str = "dispersed", init_aggregated_above=None, init_states=None,
     cluster_sweeps_per_swap: int = 0, cluster_max_step: int = 1,
+    observable_stride: int = 1,
 ) -> Tuple[List[MultiReplica], np.ndarray, np.ndarray, np.ndarray]:
     """Run multi-chain REMD.
 
@@ -1160,7 +1217,14 @@ def run_remd_multichain(
     translations per lane and cycle (max step ``cluster_max_step``, see
     :func:`multichain_moves.cluster_translation_block`) after the rotation block,
     with a 7-row move-counter block; K = 0 (default) is the historical sampler.
+
+    ``observable_stride`` k records the per-cycle observables only on cycles
+    with ``cycle % k == 0`` (walker history, swaps and counters stay per cycle);
+    k = 1 (default) records every cycle, as historically.
     """
+    obs_stride = int(observable_stride)
+    if obs_stride < 1:
+        raise ValueError("observable_stride must be >= 1")
     if seed is None:
         seed = random.SystemRandom().randrange(1, 2 ** 31)
     base_seed = int(seed)
@@ -1222,10 +1286,14 @@ def run_remd_multichain(
             track_degrees=track_degrees, init_state=init_state,
             init_aggregated_above=init_aggregated_above, init_states=init_states,
             cluster_counters=n_cluster_sweeps > 0, executor=executor)
-        # Coordination accumulators use exactly compute_statistics' burn-in index.
-        coord_start = obs._post_burnin(n_cycles, burnin_frac)
+        # Coordination accumulators use exactly compute_statistics' burn-in index
+        # (in recorded samples; with an observable stride k the window starts at
+        # cycle s*k, s = floor(n_records * burnin_frac) -- floor(n_cycles *
+        # burnin_frac) for k = 1).
+        coord_start = coord_window_start(n_cycles, burnin_frac, obs_stride)
         for rep in replicas:
             rep.coord_start_cycle = int(coord_start)
+            rep.obs_stride = int(obs_stride)
 
         swap_props = np.zeros(max(nT - 1, 0), dtype=np.int64)
         swap_accs = np.zeros(max(nT - 1, 0), dtype=np.int64)
@@ -1235,8 +1303,19 @@ def run_remd_multichain(
 
         save_configurations = snapshot_writer is not None
         report_every = max(1, n_cycles // 10)
+        obs_spec = (cluster_contact_threshold, kernel, track_degrees,
+                    coop_q_sat if track_degrees else 1.0, degree_weights)
+        t_report = time.perf_counter()
 
         for cycle in range(n_cycles):
+            record = cycle % obs_stride == 0
+            do_snapshot = (
+                save_configurations and cycle >= snapshot_start_cycle
+                and ((cycle - snapshot_start_cycle) % snapshot_stride) == 0)
+            need_obs = record or do_snapshot
+            # State-only observables per lane, computed right after its sweep
+            # and carried with the state through the swaps below.
+            pending = [None] * nT
             if executor is not None:
                 futures = [
                     executor.submit(
@@ -1251,15 +1330,19 @@ def run_remd_multichain(
                         lambda_intra, lambda_inter, kappa_bend,
                         _lane_seed(base_seed, cycle, k), debug_contacts,
                         cooperativity, replicas[k].state.degrees, degree_weights, kernel,
-                        n_cluster_sweeps, cluster_max_step)
+                        n_cluster_sweeps, cluster_max_step,
+                        obs_spec if need_obs else None)
                     for k in range(nT)]
                 for k, fut in enumerate(futures):
+                    res = fut.result()
                     (coords, counts_tuple, counters, n_bend, intra_by_chain,
-                     degrees) = fut.result()
+                     degrees) = res[:6]
+                    if need_obs:
+                        pending[k] = res[6]
                     rep = replicas[k]
                     rep.state = MultiChainState(
                         coords_unwrapped=np.asarray(coords, dtype=np.int64),
-                        site_owner=mcs.build_site_owner(coords, L),
+                        site_owner=None,  # built lazily if a Python reader needs it
                         counts=ContactCounts.from_tuple(counts_tuple), box_size=L,
                         n_bend=int(n_bend),
                         intra_contacts_by_chain=np.asarray(
@@ -1278,6 +1361,8 @@ def run_remd_multichain(
                              degree_weights=degree_weights, kernel=kernel,
                              n_cluster_sweeps=n_cluster_sweeps,
                              cluster_max_step=cluster_max_step)
+                    if need_obs:
+                        pending[k] = _lane_structural_observables(rep.state, *obs_spec)
 
             # Even/odd adjacent swaps (temperatures fixed to lanes).  The actual
             # production swap operation is attempt_swap; the deterministic
@@ -1295,12 +1380,11 @@ def run_remd_multichain(
                     wa, wb = lane_walker[k], lane_walker[k + 1]
                     lane_walker[k], lane_walker[k + 1] = wb, wa
                     walker_lane[wa], walker_lane[wb] = k + 1, k
+                    pending[k], pending[k + 1] = pending[k + 1], pending[k]
             walker_lane_history[cycle] = walker_lane
 
-            # Observable recording (main process only).
-            do_snapshot = (
-                save_configurations and cycle >= snapshot_start_cycle
-                and ((cycle - snapshot_start_cycle) % snapshot_stride) == 0)
+            # Observable recording (main process: only the temperature-dependent
+            # terms are evaluated here).
             if do_snapshot:
                 snap_coords = np.empty((nT, M, N, 3), dtype=np.int64)
                 snap_mi = np.empty(nT, dtype=np.int64)
@@ -1310,55 +1394,46 @@ def run_remd_multichain(
                 snap_hist = np.empty((nT, 7), dtype=np.int64)
                 snap_S = np.empty(nT, dtype=np.float64)
 
-            for k, rep in enumerate(replicas):
-                cyc = obs.cycle_observables(
-                    rep.state, cluster_contact_threshold,
-                    pair_counts=(_kernel_module().interchain_pair_counts(rep.state)
-                                 if kernel == "numba" else None))
-                u = reduced_potential_state(
-                    rep.state, rep.T, model_name, params, Tref, Tscale,
-                    lambda_intra, lambda_inter, kappa_bend,
-                    cooperativity=cooperativity, degree_weights=degree_weights)
-                rep.u_traj.append(u)
-                rep.eeff_traj.append(rep.T * u)
-                rep.m_intra_traj.append(cyc["m_intra"])
-                rep.m_inter_traj.append(cyc["m_inter"])
-                rep.f_inter_traj.append(cyc["f_inter"])
-                rep.rg_traj.append(cyc["mean_chain_rg_lattice"])
-                rep.rg2_traj.append(cyc["mean_chain_rg2_lattice"])
-                rep.per_chain_rg_traj.append(
-                    np.asarray(cyc["per_chain_rg_lattice"], dtype=np.float64))
-                rep.std_chain_rg_traj.append(cyc["std_chain_rg_lattice"])
-                rep.lcs_traj.append(cyc["largest_cluster_size"])
-                rep.lcf_traj.append(cyc["largest_cluster_fraction"])
-                rep.n_clusters_traj.append(cyc["n_clusters"])
-                rep.dc_lattice_traj.append(cyc["dc_lattice"])
-                rep.dc_over_L_traj.append(cyc["dc_over_L"])
-                # Cached total bend count (O(1) read); additive supplementary
-                # observable, never alters sampling.
-                rep.n_bend_traj.append(int(rep.state.n_bend))
-                # Coordination observables (additive; never alter sampling).
-                # Per-bead split degrees come from the cache when the run tracks
-                # them, otherwise from one O(M*N) oracle pass.
-                degrees = (rep.state.degrees if rep.state.degrees is not None
-                           else (_kernel_module().contact_degrees_split(rep.state)
-                                 if kernel == "numba"
-                                 else mcc.contact_degrees_split(rep.state)))
-                coord = obs.split_degree_summary(degrees, M, N)
-                rep.degree_hist_traj.append(coord["degree_hist"])
-                if cycle >= coord_start:
-                    rep.coord_joint += coord["joint"]
-                    rep.coord_k_intra_by_position += coord["k_intra_by_position"]
-                    rep.coord_k_inter_by_position += coord["k_inter_by_position"]
-                    rep.coord_n_post += 1
-                if track_degrees:
-                    S = mcc.cooperative_sum_from_joint(
-                        coord["joint"], coop_q_sat, degree_weights)
-                    b_T = remd.reduced_bias(model_name, params, rep.T, Tref, Tscale)
-                    rep.coop_sum_traj.append(S)
-                    rep.u_linear_traj.append(
-                        coop_scale * float(b_T) * cyc["m_total"])
-                    rep.u_coop_traj.append(-coop_scale * coop_A0 * S)
+            for k, rep in (enumerate(replicas) if need_obs else ()):
+                cyc, coord, S = pending[k]
+                if record:
+                    u = reduced_potential_state(
+                        rep.state, rep.T, model_name, params, Tref, Tscale,
+                        lambda_intra, lambda_inter, kappa_bend,
+                        cooperativity=cooperativity, degree_weights=degree_weights)
+                    rep.u_traj.append(u)
+                    rep.eeff_traj.append(rep.T * u)
+                    rep.m_intra_traj.append(cyc["m_intra"])
+                    rep.m_inter_traj.append(cyc["m_inter"])
+                    rep.f_inter_traj.append(cyc["f_inter"])
+                    rep.rg_traj.append(cyc["mean_chain_rg_lattice"])
+                    rep.rg2_traj.append(cyc["mean_chain_rg2_lattice"])
+                    rep.per_chain_rg_traj.append(
+                        np.asarray(cyc["per_chain_rg_lattice"], dtype=np.float64))
+                    rep.std_chain_rg_traj.append(cyc["std_chain_rg_lattice"])
+                    rep.lcs_traj.append(cyc["largest_cluster_size"])
+                    rep.lcf_traj.append(cyc["largest_cluster_fraction"])
+                    rep.n_clusters_traj.append(cyc["n_clusters"])
+                    rep.dc_lattice_traj.append(cyc["dc_lattice"])
+                    rep.dc_over_L_traj.append(cyc["dc_over_L"])
+                    # Cached total bend count (O(1) read); additive supplementary
+                    # observable, never alters sampling.
+                    rep.n_bend_traj.append(int(rep.state.n_bend))
+                    # Coordination observables (additive; never alter sampling).
+                    # Per-bead split degrees come from the cache when the run
+                    # tracks them, otherwise from one O(M*N) oracle pass.
+                    rep.degree_hist_traj.append(coord["degree_hist"])
+                    if cycle >= coord_start:
+                        rep.coord_joint += coord["joint"]
+                        rep.coord_k_intra_by_position += coord["k_intra_by_position"]
+                        rep.coord_k_inter_by_position += coord["k_inter_by_position"]
+                        rep.coord_n_post += 1
+                    if track_degrees:
+                        b_T = remd.reduced_bias(model_name, params, rep.T, Tref, Tscale)
+                        rep.coop_sum_traj.append(S)
+                        rep.u_linear_traj.append(
+                            coop_scale * float(b_T) * cyc["m_total"])
+                        rep.u_coop_traj.append(-coop_scale * coop_A0 * S)
                 if do_snapshot:
                     snap_coords[k] = rep.state.coords_unwrapped
                     snap_mi[k] = cyc["m_intra"]
@@ -1367,7 +1442,7 @@ def run_remd_multichain(
                     snap_lcs[k] = cyc["largest_cluster_size"]
                     snap_hist[k] = coord["degree_hist"]
                     if track_degrees:
-                        snap_S[k] = rep.coop_sum_traj[-1]
+                        snap_S[k] = S
 
             if do_snapshot:
                 snapshot_writer.append(
@@ -1382,7 +1457,10 @@ def run_remd_multichain(
                 rates = " ".join(
                     f"{swap_accs[k] / swap_props[k]:.2f}" if swap_props[k] else "n/a"
                     for k in range(nT - 1))
-                print(f"  cycle {cycle + 1:>5}/{n_cycles}  swap: {rates}")
+                now = time.perf_counter()
+                print(f"  cycle {cycle + 1:>5}/{n_cycles}  swap: {rates}  "
+                      f"[{(now - t_report) / report_every:.3f} s/cycle]", flush=True)
+                t_report = now
     finally:
         if executor is not None:
             executor.shutdown(wait=True)
@@ -1460,7 +1538,10 @@ def _coordination_distributions(replicas, M: int, N: int) -> dict:
     if replicas and replicas[0].coop_sum_traj:
         S_mean, S_std = [], []
         for r in replicas:
-            post = np.asarray(r.coop_sum_traj, dtype=float)[r.coord_start_cycle:]
+            # coord_start_cycle is a cycle index; records are every obs_stride cycles
+            # and coord_start_cycle is a multiple of it (coord_window_start).
+            first = int(r.coord_start_cycle) // max(1, int(r.obs_stride))
+            post = np.asarray(r.coop_sum_traj, dtype=float)[first:]
             S_mean.append(float(post.mean()) if post.size else float("nan"))
             S_std.append(float(post.std(ddof=0)) if post.size else float("nan"))
         out["coord_S_mean"] = np.array(S_mean, dtype=float)
@@ -1819,6 +1900,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--cluster-max-step", type=int, default=1, dest="cluster_max_step",
         help="cluster displacement: 1 = the six unit lattice vectors; D >= 2 = uniform "
              "in [-D, D]^3 without 0 (requires D <= (L-1)//2)")
+    eq.add_argument(
+        "--observable-stride", type=int, default=1, dest="observable_stride",
+        help="record the per-cycle observables every k cycles (cycles with "
+             "cycle %% k == 0); swaps, walker history and move counters stay per "
+             "cycle. 1 = every cycle (historical). Use >= 10 for long M >= 64 runs: "
+             "memory and checkpoint size scale with the number of records")
     return ap
 
 
@@ -1871,6 +1958,8 @@ def _validate_cli(args) -> None:
         raise ValueError("--cluster-max-step requires --cluster-sweeps-per-swap > 0")
     if args.cluster_sweeps_per_swap > 0:
         mvs.validate_cluster_max_step(args.cluster_max_step, args.box_size)
+    if args.observable_stride < 1:
+        raise ValueError("--observable-stride must be >= 1")
 
 
 # ---------------------------------------------------------------------------
@@ -1998,7 +2087,8 @@ def main(argv=None) -> None:
             kernel=args.kernel, init_state=args.init_state,
             init_aggregated_above=args.init_aggregated_above,
             cluster_sweeps_per_swap=args.cluster_sweeps_per_swap,
-            cluster_max_step=args.cluster_max_step)
+            cluster_max_step=args.cluster_max_step,
+            observable_stride=args.observable_stride)
         if snapshot_writer is not None:
             snapshot_writer.update_metadata({
                 "end_time": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())})
@@ -2025,12 +2115,15 @@ def main(argv=None) -> None:
         parameter_source=parameter_source, fit_summary_json=fit_summary_json,
         kappa_bend=kappa_bend, fit_chain_length=fit_chain_length,
         cooperativity=cooperativity, degree_weights=degree_weights)
-    if _v2_options(args):  # additive v2 provenance, absent from classic runs
+    if any(r.init_kind != "dispersed" for r in replicas) or args.init_state != "dispersed":
+        # additive v2 provenance, absent from classic (dispersed-start) runs
         dist["lane_init_kinds"] = np.array([str(r.init_kind) for r in replicas])
     if _cluster_moves_on(args):
         dist["cluster_sweeps_per_swap"] = int(args.cluster_sweeps_per_swap)
         dist["cluster_max_step"] = int(args.cluster_max_step)
-    move_names = (tuple(mvs.MOVE_TYPES) + (mvs.CLUSTER_MOVE_NAME,)
+    if args.observable_stride != 1:
+        dist["observable_stride"] = int(args.observable_stride)
+    move_names =(tuple(mvs.MOVE_TYPES) + (mvs.CLUSTER_MOVE_NAME,)
                   if _cluster_moves_on(args) else mvs.MOVE_TYPES)
 
     out_files = {
@@ -2051,11 +2144,13 @@ def main(argv=None) -> None:
         diagnostics = mcd.compute_multichain_diagnostics(
             replicas, swap_props, swap_accs, walker_hist, Ts,
             burnin_frac=args.burnin_frac, rg_scale=args.rg_scale,
-            **({"cluster": True} if _cluster_moves_on(args) else {}))
+            **({"cluster": True} if _cluster_moves_on(args) else {}),
+            observable_stride=args.observable_stride)
         diag_files = mcd.save_all_diagnostics(
             diagnostics, replicas, walker_hist, Ts, out_prefix=args.out_prefix,
             burnin_frac=args.burnin_frac, rg_scale=args.rg_scale,
-            save_trajectories=args.diagnostic_trajectories)
+            save_trajectories=args.diagnostic_trajectories,
+            observable_stride=args.observable_stride)
         out_files.update(diag_files)
         nwarn = len(diagnostics["warnings"])
         print(f"Diagnostics: {nwarn} warning(s)"
@@ -2198,6 +2293,8 @@ def _v2_options(args) -> dict:
     if int(getattr(args, "cluster_sweeps_per_swap", 0)) > 0:
         opts["cluster_sweeps_per_swap"] = int(args.cluster_sweeps_per_swap)
         opts["cluster_max_step"] = int(args.cluster_max_step)
+    if int(getattr(args, "observable_stride", 1)) != 1:
+        opts["observable_stride"] = int(args.observable_stride)
     return opts
 
 

@@ -32,9 +32,10 @@ How bit-identity is kept (see isaw_kernels for the RNG and potential rules):
   with canonicalize_chain_coordinates.
 * Floating-point expressions repeat the sampler's operand order.
 
-The Python occupancy dict ``site_owner`` is rebuilt from the coordinates after
-the sweep.  The sampler never depends on its iteration order: the
-multiprocessing path already rebuilds it every cycle.
+The Python occupancy dict ``site_owner`` is invalidated before the sweep and
+rebuilt lazily from the coordinates (global-ID order) only if something reads it
+(see multichain_state).  The sampler never depends on its iteration order: the
+multiprocessing path has always rebuilt it every cycle.
 """
 from __future__ import annotations
 
@@ -707,6 +708,9 @@ def mc_sweep_numba(state, counters, rng: random.Random, *, n_local: int, n_trans
         if gtab is None:
             raise ValueError("local cooperativity requires the g table")
     gt = np.ascontiguousarray(np.asarray(gtab if gtab is not None else [0.0], dtype=np.float64))
+    # The coordinates change below: drop the Python occupancy map now (rebuilt
+    # lazily, from the coordinates, only if something reads it).
+    state.site_owner = None
     nb = M * N
     V = L * L * L
     grid = np.zeros(V, dtype=np.int64)
@@ -735,8 +739,6 @@ def mc_sweep_numba(state, counters, rng: random.Random, *, n_local: int, n_trans
     state.counts.intra = int(counts[0])
     state.counts.inter = int(counts[1])
     state.n_bend = int(nbend[0])
-    wrapped = np.mod(coords, L).reshape(-1, 3).tolist()
-    state.site_owner = {tuple(s): g for g, s in enumerate(wrapped)}
 
 
 def check_move_tables(mvs, remd) -> None:

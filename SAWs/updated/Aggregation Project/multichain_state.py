@@ -247,10 +247,14 @@ class MultiChainState:
         return int(global_id) % self.chain_length
 
     def copy(self) -> "MultiChainState":
-        """Deep-ish copy safe for independent MC evolution (Windows spawn safe)."""
+        """Deep-ish copy safe for independent MC evolution (Windows spawn safe).
+
+        A not-yet-built (lazy) occupancy map stays lazy in the copy.
+        """
+        so = self.__dict__.get("_site_owner")
         return MultiChainState(
             coords_unwrapped=self.coords_unwrapped.copy(),
-            site_owner=dict(self.site_owner),
+            site_owner=None if so is None else dict(so),
             counts=self.counts.copy(),
             box_size=int(self.box_size),
             n_bend=int(self.n_bend),
@@ -259,6 +263,32 @@ class MultiChainState:
             degree_joint=(None if self.degree_joint is None
                           else self.degree_joint.copy()),
         )
+
+
+def _get_site_owner(self) -> dict:
+    so = self.__dict__.get("_site_owner")
+    if so is None:
+        so = build_site_owner(self.coords_unwrapped, self.box_size)
+        self.__dict__["_site_owner"] = so
+    return so
+
+
+def _set_site_owner(self, value) -> None:
+    self.__dict__["_site_owner"] = value
+
+
+# Lazy occupancy map (equilibration v2, performance only).  ``site_owner`` stays
+# a dataclass field, so constructors, copies and pickles are unchanged, but it is
+# served by this property: ``None`` means "not built yet" and the first read
+# builds it with build_site_owner (global-ID insertion order, exactly what the
+# numba kernel used to rebuild after every sweep).  The compiled sweep, the
+# multiprocessing reconstruction and the compiled observables never read it, so
+# numba runs stop paying an O(M*N) Python dict build per lane and cycle; every
+# reader (Python moves, Python oracles, validate_state, tests) gets a correct map.
+# Installed after the class body so @dataclass sees a plain field.
+MultiChainState.site_owner = property(
+    _get_site_owner, _set_site_owner,
+    doc="wrapped site -> global bead ID; built lazily from coords_unwrapped when unset")
 
 
 def degree_joint_from_degrees(degrees: np.ndarray) -> np.ndarray:

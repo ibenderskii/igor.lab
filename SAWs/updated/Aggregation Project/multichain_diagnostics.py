@@ -109,6 +109,7 @@ def compute_multichain_diagnostics(
     walker_temp_index: np.ndarray, Ts: np.ndarray, *,
     burnin_frac: float, n_blocks: int = DEFAULT_MC_DIAG_N_BLOCKS,
     thresholds: dict | None = None, rg_scale: float = 1.0, cluster: bool = False,
+    observable_stride: int = 1,
 ) -> dict:
     """Assemble per-lane convergence + per-walker mixing diagnostics and warnings.
 
@@ -116,6 +117,9 @@ def compute_multichain_diagnostics(
     uses the full temperature-index history (burn-in is part of mixing).
     ``cluster=True`` (runs with cluster translations) adds the per-lane cluster
     acceptance, its summary minimum, threshold and freezing warning.
+    ``observable_stride`` k > 1 (observables recorded every k cycles) is reported
+    as ``sample_spacing_cycles``: lane tau_int / ESS are then in samples, the
+    walker diagnostics stay per cycle.
     """
     nT = len(replicas)
     Ts = np.asarray(Ts, dtype=float)
@@ -300,7 +304,7 @@ def compute_multichain_diagnostics(
                   float(cl), thr[CLUSTER_MOVE_THRESHOLD_KEY],
                   temperature_index=i, temperature=lane["temperature"])
 
-    return {
+    out = {
         "thresholds": {k: thr[k] for k in threshold_keys},
         "n_blocks": int(n_blocks),
         "burnin_frac": float(burnin_frac),
@@ -313,6 +317,9 @@ def compute_multichain_diagnostics(
         "walkers": walker_diag,
         "warnings": warnings,
     }
+    if int(observable_stride) != 1:
+        out["sample_spacing_cycles"] = int(observable_stride)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +405,7 @@ def save_walker_occupancy_csv(diagnostics: dict, out_prefix: str) -> str:
 def save_diagnostic_trajectories_npz(
     replicas: list, walker_temp_index: np.ndarray, Ts: np.ndarray, *,
     burnin_frac: float, out_prefix: str, rg_scale: float = 1.0,
+    observable_stride: int = 1,
 ) -> str:
     """Save compact post-burn-in per-lane trajectories (no object arrays).
 
@@ -405,11 +413,16 @@ def save_diagnostic_trajectories_npz(
     ``(nT, n_post, M)``; the walker temperature-index trace is
     ``(n_post, n_walkers)``.  Lengths are uniform across lanes because every lane
     runs the same number of cycles, so the arrays are strictly rectangular.
+    With ``observable_stride`` k the observables are records every k cycles: the
+    burn-in drops the first s records (s = floor(n_records * burnin_frac)), i.e.
+    cycles < s*k, and the walker trace is subsampled at the recorded cycles,
+    ``wti[s*k::k]``, so both stay aligned (k = 1: ``wti[s:]``, as before).
     """
     path = f"{out_prefix}_diagnostic_trajectories.npz"
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    n_cycles = max((len(r.u_traj) for r in replicas), default=0)
-    s = _post_burnin_slice(n_cycles, burnin_frac)
+    n_records = max((len(r.u_traj) for r in replicas), default=0)
+    s = _post_burnin_slice(n_records, burnin_frac)
+    k = int(observable_stride)
     rg = np.float32(rg_scale)
 
     def stack_scalar(attr, dtype=np.float32, scale=1.0):
@@ -422,7 +435,7 @@ def save_diagnostic_trajectories_npz(
         dtype=np.float32)  # (nT, n_post, M)
 
     wti = np.asarray(walker_temp_index)
-    wti_post = (wti[s:].astype(np.int16) if wti.ndim == 2
+    wti_post = (wti[s * k::k].astype(np.int16) if wti.ndim == 2
                 else np.empty((0, 0), dtype=np.int16))
 
     # Raw contact arrays (extensive; also the base for the intensive forms).
@@ -438,7 +451,7 @@ def save_diagnostic_trajectories_npz(
 
     arrays = {
         "Ts": np.asarray(Ts, dtype=np.float64),
-        "burnin_start_cycle": np.int64(s),
+        "burnin_start_cycle": np.int64(s * k),
         "n_chains": np.int64(M),
         "u_post": stack_scalar("u_traj"),
         "m_intra_post": m_intra_post,
@@ -462,6 +475,8 @@ def save_diagnostic_trajectories_npz(
         "n_bend_post": stack_scalar("n_bend_traj", dtype=np.int32),
         "walker_temp_index_post": wti_post,
     }
+    if k != 1:
+        arrays["observable_stride"] = np.int64(k)
     np.savez_compressed(path, **arrays)
     print(f"Saved {path}")
     return path
@@ -470,7 +485,7 @@ def save_diagnostic_trajectories_npz(
 def save_all_diagnostics(
     diagnostics: dict, replicas: list, walker_temp_index: np.ndarray,
     Ts: np.ndarray, *, out_prefix: str, burnin_frac: float, rg_scale: float,
-    save_trajectories: bool,
+    save_trajectories: bool, observable_stride: int = 1,
 ) -> Dict[str, str]:
     """Write the diagnostics JSON + CSVs (+ optional trajectory NPZ); return map."""
     files = {
@@ -482,5 +497,5 @@ def save_all_diagnostics(
     if save_trajectories:
         files["diagnostic_trajectories_npz"] = save_diagnostic_trajectories_npz(
             replicas, walker_temp_index, Ts, burnin_frac=burnin_frac,
-            out_prefix=out_prefix, rg_scale=rg_scale)
+            out_prefix=out_prefix, rg_scale=rg_scale, observable_stride=observable_stride)
     return files
