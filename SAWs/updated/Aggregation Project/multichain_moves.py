@@ -35,8 +35,9 @@ import numpy as np
 import remd_uniform_chain_2_new as _remd  # ROT_MATS (proper cubic rotations)
 from lattice_bending import delta_bends as _delta_bends
 from multichain_state import (
-    NN6, MultiChainState, wrap_coordinate, canonicalize_chain_coordinates)
-from multichain_contacts import delta_contacts, apply_moved_beads
+    NN6, MultiChainState, wrap_coordinate, canonicalize_chain_coordinates,
+    assert_bends_match)
+from multichain_contacts import delta_contacts, apply_moved_beads, assert_counts_match
 
 Site = Tuple[int, int, int]
 
@@ -53,10 +54,19 @@ MOVE_COUNTER_COLS = ("proposed", "geometrically_valid", "state_changing",
 _N_MOVES = len(MOVE_TYPES)
 _N_COLS = len(MOVE_COUNTER_COLS)
 
+# Opt-in rigid cluster translation (equilibration v2).  Like the single-chain
+# reptation move it is kept OUT of MOVE_TYPES: its counter row (index 6) exists
+# only when the move is enabled, so default counter blocks stay (6, 4).
+CLUSTER_MOVE_NAME = "cluster_translation"
+CLUSTER_MOVE_INDEX = _N_MOVES
 
-def new_move_counters() -> np.ndarray:
-    """Zeroed (_N_MOVES, 4) counter block: proposed/valid/state_changing/accepted."""
-    return np.zeros((_N_MOVES, _N_COLS), dtype=np.int64)
+
+def new_move_counters(cluster: bool = False) -> np.ndarray:
+    """Zeroed counter block: proposed/valid/state_changing/accepted per move type.
+
+    Shape (6, 4); (7, 4) with ``cluster=True`` (row 6 = cluster translation).
+    """
+    return np.zeros((_N_MOVES + int(bool(cluster)), _N_COLS), dtype=np.int64)
 
 
 @dataclass
@@ -411,3 +421,209 @@ def apply_proposal(state: MultiChainState, proposal: MoveProposal,
     apply_moved_beads(state, proposal.moved, delta, degree_changes)
     canonicalize_chain_coordinates(state, proposal.chain)
     state.n_bend = int(state.n_bend) + int(delta_bends)
+
+
+# ---------------------------------------------------------------------------
+# Rigid cluster translation (equilibration v2, opt-in)
+# ---------------------------------------------------------------------------
+#
+# A cluster is a connected component of chains linked by >= 1 interchain
+# nearest-neighbour contact on the wrapped lattice -- exactly the adjacency of
+# m_inter, so always threshold 1, whatever --cluster-contact-threshold says
+# (that flag only defines the cluster OBSERVABLES).  One block:
+#
+#   1. label the clusters once (canonical: numbered by smallest member chain);
+#      skip the block, drawing nothing, when there is only one cluster;
+#   2. K * n_c attempts, each: r = randrange(n_c), displacement index =
+#      randrange(n_d), then two full passes over the cluster's beads --
+#      pass 1 (geometric validity): no new site is owned by a non-member;
+#      pass 2 (acceptance): no NN6 neighbour of a new site is a non-member;
+#   3. an accepted move removes every old member site, then writes every new
+#      one, and re-bases each member chain into the primary box.
+#
+# Detailed balance: a threshold-1 cluster has no contact with a non-member, a
+# rigid translation preserves every wrapped relative displacement (so every
+# intra contact, member-member contact, bend, per-chain count and per-bead
+# degree), and pass 2 forbids new member/non-member contacts.  Hence an
+# accepted move leaves the reduced potential unchanged (acceptance 1, no
+# Metropolis draw) and the partition -- so n_c -- invariant.  P(x -> y) =
+# 1/(n_c n_d) for (r, d) equals P(y -> x) for (r, -d): the displacement set is
+# closed under negation and 1 <= D <= (L-1)//2 rules out two displacements
+# reaching the same y.  K * n_c attempts with n_c conserved is a class-wise
+# power of a reversible kernel, so it preserves the Boltzmann distribution.
+# Counters (row 6): proposed / valid (pass 1) / state_changing (= valid, every
+# wrapped site moves) / accepted (pass 2).
+
+def validate_cluster_max_step(max_step, box_size: int) -> int:
+    """Return D as int; require 1 <= D <= (L-1)//2 (no displacement aliasing)."""
+    L = int(box_size)
+    D = int(max_step)
+    if D != max_step or D < 1 or D > (L - 1) // 2:
+        raise ValueError(
+            f"cluster max step must be an integer in [1, (L-1)//2 = {(L - 1) // 2}] "
+            f"for L={L}, got {max_step!r}")
+    return D
+
+
+def n_cluster_displacements(max_step: int) -> int:
+    """Number of displacement choices: the 6 unit vectors for D=1, else (2D+1)^3-1."""
+    D = int(max_step)
+    return 6 if D == 1 else (2 * D + 1) ** 3 - 1
+
+
+def cluster_displacement(index: int, max_step: int) -> Tuple[int, int, int]:
+    """Displacement for draw ``index`` in [0, n_cluster_displacements(D)).
+
+    D = 1: ``NN6[index]``.  D >= 2: the lexicographic enumeration of
+    [-D, D]^3 with the zero vector skipped; index i and n_d - 1 - i are
+    opposite vectors.
+    """
+    D = int(max_step)
+    if D == 1:
+        return NN6[int(index)]
+    W = 2 * D + 1
+    k = int(index)
+    if k >= (W ** 3 - 1) // 2:
+        k += 1  # skip (0, 0, 0)
+    return (k // (W * W) - D, (k // W) % W - D, k % W - D)
+
+
+def chain_cluster_labels(state: MultiChainState):
+    """Threshold-1 chain clusters: (labels (M,) int64, members list of chain lists).
+
+    Labels are canonical -- clusters numbered in order of their smallest chain
+    index, members ascending -- so they do not depend on the iteration order of
+    ``site_owner`` and equal the numba kernel's labels exactly.
+    """
+    M = state.n_chains
+    N = state.chain_length
+    L = int(state.box_size)
+    so = state.site_owner
+    parent = list(range(M))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for (x, y, z), gid in so.items():
+        c = int(gid) // N
+        for dx, dy, dz in NN6:
+            o = so.get(((x + dx) % L, (y + dy) % L, (z + dz) % L))
+            if o is not None and int(o) // N != c:
+                ra, rb = find(c), find(int(o) // N)
+                if ra != rb:
+                    parent[ra] = rb
+    labels = np.empty(M, dtype=np.int64)
+    members: list = []
+    root_label: dict = {}
+    for c in range(M):
+        r = find(c)
+        if r not in root_label:
+            root_label[r] = len(members)
+            members.append([])
+        labels[c] = root_label[r]
+        members[root_label[r]].append(c)
+    return labels, members
+
+
+def cluster_trial(state: MultiChainState, labels, chains, r: int, d) -> Tuple[bool, bool]:
+    """(valid, accepted) for translating cluster ``r`` (member ``chains``) by ``d``.
+
+    Side-effect free.  Pass 1 over every member bead: a new wrapped site owned by
+    a non-member makes the move invalid.  Pass 2 (only if valid) over every
+    member bead: an occupied NN6 neighbour of a new site that belongs to a
+    non-member rejects it.  Member-owned sites never block: all members move.
+    """
+    N = state.chain_length
+    L = int(state.box_size)
+    so = state.site_owner
+    coords = state.coords_unwrapped
+    dx, dy, dz = int(d[0]), int(d[1]), int(d[2])
+    new_sites = []
+    for c in chains:
+        for i in range(N):
+            p = coords[c, i]
+            s = ((int(p[0]) + dx) % L, (int(p[1]) + dy) % L, (int(p[2]) + dz) % L)
+            o = so.get(s)
+            if o is not None and labels[int(o) // N] != r:
+                return False, False
+            new_sites.append(s)
+    for (x, y, z) in new_sites:
+        for ex, ey, ez in NN6:
+            o = so.get(((x + ex) % L, (y + ey) % L, (z + ez) % L))
+            if o is not None and labels[int(o) // N] != r:
+                return True, False
+    return True, True
+
+
+def apply_cluster_translation(state: MultiChainState, chains, d) -> None:
+    """Translate every member chain by ``d`` in three phases (pop all, write all,
+    re-base each chain).  Counts, per-chain counts, degrees and bends are
+    unchanged by construction (see the module comment above)."""
+    N = state.chain_length
+    L = int(state.box_size)
+    so = state.site_owner
+    coords = state.coords_unwrapped
+    for c in chains:
+        for i in range(N):
+            p = coords[c, i]
+            del so[(int(p[0]) % L, int(p[1]) % L, int(p[2]) % L)]
+    dv = np.asarray(d, dtype=coords.dtype)
+    for c in chains:
+        coords[c] += dv
+        for i in range(N):
+            p = coords[c, i]
+            so[(int(p[0]) % L, int(p[1]) % L, int(p[2]) % L)] = c * N + i
+    for c in chains:
+        canonicalize_chain_coordinates(state, c)
+
+
+def check_cluster_counters(counters) -> None:
+    """Cluster moves need the 7-row counter block (C-contiguous int64)."""
+    c = np.asarray(counters)
+    if c.dtype != np.int64 or c.shape != (_N_MOVES + 1, _N_COLS):
+        raise ValueError(
+            f"cluster moves need a ({_N_MOVES + 1}, {_N_COLS}) int64 move-counter block "
+            f"(new_move_counters(cluster=True)); got {c.dtype} {c.shape}")
+
+
+def cluster_translation_block(state: MultiChainState, counters: np.ndarray,
+                              rng: random.Random, n_cluster_sweeps: int,
+                              max_step: int = 1, debug: bool = False) -> None:
+    """Run ``n_cluster_sweeps * n_clusters`` cluster-translation attempts in place.
+
+    The Python reference for ``multichain_kernels._cluster_block`` (same draws,
+    same passes, same counters).  With ``debug`` every accepted move is checked
+    against the full contact / bend oracles and the partition is re-derived.
+    """
+    K = int(n_cluster_sweeps)
+    if K <= 0:
+        return
+    D = validate_cluster_max_step(max_step, state.box_size)
+    check_cluster_counters(counters)
+    labels, members = chain_cluster_labels(state)
+    n_c = len(members)
+    if n_c <= 1:
+        return  # a whole-box translation changes nothing physical
+    n_d = n_cluster_displacements(D)
+    row = CLUSTER_MOVE_INDEX
+    for _ in range(K * n_c):
+        counters[row, 0] += 1
+        r = rng.randrange(n_c)
+        d = cluster_displacement(rng.randrange(n_d), D)
+        valid, accepted = cluster_trial(state, labels, members[r], r, d)
+        if not valid:
+            continue
+        counters[row, 1] += 1
+        counters[row, 2] += 1
+        if not accepted:
+            continue
+        apply_cluster_translation(state, members[r], d)
+        counters[row, 3] += 1
+        if debug:
+            assert_counts_match(state, "after cluster_translation")
+            assert_bends_match(state, "after cluster_translation")
+            if not np.array_equal(chain_cluster_labels(state)[0], labels):
+                raise AssertionError("cluster translation changed the chain partition")

@@ -247,10 +247,14 @@ class MultiChainState:
         return int(global_id) % self.chain_length
 
     def copy(self) -> "MultiChainState":
-        """Deep-ish copy safe for independent MC evolution (Windows spawn safe)."""
+        """Deep-ish copy safe for independent MC evolution (Windows spawn safe).
+
+        A not-yet-built (lazy) occupancy map stays lazy in the copy.
+        """
+        so = self.__dict__.get("_site_owner")
         return MultiChainState(
             coords_unwrapped=self.coords_unwrapped.copy(),
-            site_owner=dict(self.site_owner),
+            site_owner=None if so is None else dict(so),
             counts=self.counts.copy(),
             box_size=int(self.box_size),
             n_bend=int(self.n_bend),
@@ -259,6 +263,32 @@ class MultiChainState:
             degree_joint=(None if self.degree_joint is None
                           else self.degree_joint.copy()),
         )
+
+
+def _get_site_owner(self) -> dict:
+    so = self.__dict__.get("_site_owner")
+    if so is None:
+        so = build_site_owner(self.coords_unwrapped, self.box_size)
+        self.__dict__["_site_owner"] = so
+    return so
+
+
+def _set_site_owner(self, value) -> None:
+    self.__dict__["_site_owner"] = value
+
+
+# Lazy occupancy map (equilibration v2, performance only).  ``site_owner`` stays
+# a dataclass field, so constructors, copies and pickles are unchanged, but it is
+# served by this property: ``None`` means "not built yet" and the first read
+# builds it with build_site_owner (global-ID insertion order, exactly what the
+# numba kernel used to rebuild after every sweep).  The compiled sweep, the
+# multiprocessing reconstruction and the compiled observables never read it, so
+# numba runs stop paying an O(M*N) Python dict build per lane and cycle; every
+# reader (Python moves, Python oracles, validate_state, tests) gets a correct map.
+# Installed after the class body so @dataclass sees a plain field.
+MultiChainState.site_owner = property(
+    _get_site_owner, _set_site_owner,
+    doc="wrapped site -> global bead ID; built lazily from coords_unwrapped when unset")
 
 
 def degree_joint_from_degrees(degrees: np.ndarray) -> np.ndarray:
@@ -647,4 +677,311 @@ def initialize_dispersed_state(
                 f"attempts; lower the volume fraction or raise "
                 f"max_placement_attempts")
 
+    return make_state(coords, L, track_degrees=track_degrees)
+
+
+# ---------------------------------------------------------------------------
+# Aggregated initial states (equilibration v2, Change 5)
+# ---------------------------------------------------------------------------
+#
+# Both builders return a fully consistent ``make_state`` state that is ONE
+# threshold-1 cluster (every chain linked to the rest by >= 1 interchain
+# nearest-neighbour contact) with bead 0 of every chain in [0, L)^3:
+#
+# * ``initialize_aggregated_state`` (``--init-state aggregated``): attach-growth.
+#   Chains are self-avoiding walks (same generator, rotations and numpy RNG
+#   family as the dispersed initializer, seeded per lane) grown one at a time
+#   onto the existing cluster.  Each new chain is offered ``n_try`` valid
+#   candidates -- placed so one of its beads sits next to a random bead of the
+#   cluster, with no overlap -- and the one with the MOST interchain contacts is
+#   kept (best-of-k, for compactness).  Typical local density ~0.2-0.4.
+# * ``initialize_compact_aggregated_state`` (``--init-state aggregated-compact``):
+#   deterministic melt-density globules.  Every chain fills the first N sites of
+#   a boustrophedon (serpentine) Hamiltonian path through an a x b x c block, and
+#   the blocks sit face to face on the M slots nearest the box centre.
+
+
+def _canonicalize_all_chains(coords: np.ndarray, L: int) -> np.ndarray:
+    """Shift each chain by box multiples so that its bead 0 lies in [0, L)^3."""
+    shift = np.floor_divide(coords[:, 0, :], L)  # (M, 3)
+    return coords - (shift * L)[:, None, :]
+
+
+def _site_index(coords: np.ndarray, L: int) -> np.ndarray:
+    """Wrapped site index x*L*L + y*L + z of every row of an (..., 3) array."""
+    w = np.mod(coords, L)
+    return (w[..., 0] * L + w[..., 1]) * L + w[..., 2]
+
+
+def _neighbour_table(L: int) -> np.ndarray:
+    """(L**3, 6) wrapped site indices of the six NN6 neighbours of every site."""
+    g = np.arange(L)
+    x, y, z = np.meshgrid(g, g, g, indexing="ij")
+    base = np.stack([x.ravel(), y.ravel(), z.ravel()], axis=1)
+    return np.stack([_site_index(base + np.asarray(v), L) for v in NN6], axis=1)
+
+
+def initialize_aggregated_state(
+    n_chains: int,
+    chain_length: int,
+    box_size: int,
+    seed: int,
+    track_degrees: bool = False,
+    n_try: int = 16,
+    placements_per_walk: int = 64,
+    max_attempts_per_chain: int = 50000,
+) -> MultiChainState:
+    """Deterministic attach-growth aggregate: one cluster, independent per seed.
+
+    Chain 0 is a random self-avoiding walk (random cubic rotation) centred near
+    the box centre.  Every later chain is grown onto the cluster: a walk and
+    rotation are drawn (redrawn every ``placements_per_walk`` placement tries),
+    and each try translates it so that a random bead of the walk lands on a
+    random FREE site adjacent to the cluster (the frontier), so a candidate that
+    does not overlap the cluster always touches it.  A candidate is VALID when
+    its wrapped sites are mutually distinct and disjoint from every placed bead.
+    Among the first ``n_try`` valid candidates the one with the most interchain
+    contacts is kept (ties: the earliest), so the aggregate stays compact.
+    Raises :class:`PlacementError` when no valid candidate is found in
+    ``max_attempts_per_chain`` tries.
+    """
+    M = int(n_chains)
+    N = int(chain_length)
+    L = _check_box_size(box_size)
+    if M < 1:
+        raise MultiChainStateError("n_chains must be >= 1")
+    if N < 2:
+        raise MultiChainStateError("chain_length must be >= 2")
+    if M * N > L ** 3:
+        raise MultiChainStateError(
+            f"volume fraction > 1: M*N={M * N} beads cannot fit in L^3={L ** 3} sites")
+    if int(n_try) < 1 or int(placements_per_walk) < 1:
+        raise MultiChainStateError("n_try and placements_per_walk must be >= 1")
+    rng = np.random.RandomState(int(seed) % (2 ** 32))
+    coords = np.zeros((M, N, 3), dtype=np.int64)
+    occ = np.zeros(L ** 3, dtype=bool)
+    nbr = _neighbour_table(L)
+    centre = np.array([L // 2, L // 2, L // 2], dtype=np.int64)
+
+    def draw_walk():
+        # A walk longer than the box may overlap its own periodic image: redraw,
+        # but give up (like the dispersed initializer) instead of looping forever.
+        for _ in range(int(max_attempts_per_chain)):
+            rotated = generate_saw(N, rng) @ _random_cubic_rotation(rng).T
+            if np.unique(_site_index(rotated, L)).size == N:
+                return rotated
+        raise PlacementError(
+            f"no self-avoiding walk of N={N} fits the L={L} torus without overlapping "
+            f"its own periodic image")
+
+    rotated = draw_walk()
+    coords[0] = rotated + (centre - np.round(rotated.mean(axis=0)).astype(np.int64))
+    occ[_site_index(coords[0], L)] = True
+    for c in range(1, M):
+        frontier = np.flatnonzero(~occ & occ[nbr].any(axis=1))
+        fx = np.stack([frontier // (L * L), (frontier // L) % L, frontier % L], axis=1)
+        best = None
+        best_contacts = -1
+        n_valid = 0
+        for att in range(int(max_attempts_per_chain)):
+            if att % int(placements_per_walk) == 0:
+                rotated = draw_walk()
+            t = rng.randint(frontier.size)
+            j = rng.randint(N)
+            candidate = rotated + (fx[t] - rotated[j])
+            idx = _site_index(candidate, L)
+            if occ[idx].any():
+                continue
+            n_valid += 1
+            contacts = int(occ[nbr[idx]].sum())
+            if contacts > best_contacts:
+                best, best_contacts = candidate, contacts
+            if n_valid >= int(n_try):
+                break
+        if best is None:
+            raise PlacementError(
+                f"attach-growth could not attach chain {c} of {M} (N={N}, L={L}) "
+                f"within {max_attempts_per_chain} tries")
+        coords[c] = best
+        occ[_site_index(best, L)] = True
+    return make_state(_canonicalize_all_chains(coords, L), L, track_degrees=track_degrees)
+
+
+def initialize_clustered_state(
+    n_chains: int,
+    chain_length: int,
+    box_size: int,
+    seed: int,
+    cluster_sizes,
+    track_degrees: bool = False,
+    n_try: int = 16,
+    placements_per_walk: int = 64,
+    max_attempts_per_chain: int = 50000,
+) -> MultiChainState:
+    """Separate attach-growth clusters plus free chains (self-check and tests).
+
+    ``cluster_sizes`` lists the number of chains of each cluster (sum <= M); the
+    remaining chains are free singletons.  Every cluster is seeded by a chain at
+    a random position that touches nothing, then grown like
+    :func:`initialize_aggregated_state` but onto its OWN frontier only, and a
+    candidate touching another cluster is rejected, so the clusters stay
+    separate.  Free chains touch nothing either.  The result therefore has
+    exactly ``len(cluster_sizes) + M - sum(cluster_sizes)`` threshold-1 clusters.
+    """
+    M = int(n_chains)
+    N = int(chain_length)
+    L = _check_box_size(box_size)
+    sizes = [int(s) for s in cluster_sizes]
+    if any(s < 1 for s in sizes) or sum(sizes) > M:
+        raise MultiChainStateError(f"bad cluster_sizes {sizes} for M={M}")
+    rng = np.random.RandomState(int(seed) % (2 ** 32))
+    coords = np.zeros((M, N, 3), dtype=np.int64)
+    occ = np.zeros(L ** 3, dtype=bool)
+    group = np.full(L ** 3, -1, dtype=np.int64)
+    nbr = _neighbour_table(L)
+
+    def draw_walk():
+        # A walk longer than the box may overlap its own periodic image: redraw,
+        # but give up (like the dispersed initializer) instead of looping forever.
+        for _ in range(int(max_attempts_per_chain)):
+            rotated = generate_saw(N, rng) @ _random_cubic_rotation(rng).T
+            if np.unique(_site_index(rotated, L)).size == N:
+                return rotated
+        raise PlacementError(
+            f"no self-avoiding walk of N={N} fits the L={L} torus without overlapping "
+            f"its own periodic image")
+
+    def place(c, candidate, g):
+        idx = _site_index(candidate, L)
+        coords[c] = candidate
+        occ[idx] = True
+        group[idx] = g
+
+    def place_free(c, g):
+        for _ in range(int(max_attempts_per_chain)):
+            cand = draw_walk() + np.array([rng.randint(L), rng.randint(L), rng.randint(L)])
+            idx = _site_index(cand, L)
+            if not occ[idx].any() and not occ[nbr[idx]].any():
+                place(c, cand, g)
+                return
+        raise PlacementError(f"could not place free chain {c} (M={M}, N={N}, L={L})")
+
+    c = 0
+    for g, size in enumerate(sizes):
+        place_free(c, g)
+        c += 1
+        for _ in range(size - 1):
+            mine = group == g
+            frontier = np.flatnonzero(~occ & mine[nbr].any(axis=1))
+            other = occ & ~mine
+            fx = np.stack([frontier // (L * L), (frontier // L) % L, frontier % L], axis=1)
+            best, best_contacts, n_valid = None, -1, 0
+            for att in range(int(max_attempts_per_chain)):
+                if att % int(placements_per_walk) == 0:
+                    rotated = draw_walk()
+                j = rng.randint(N)
+                cand = rotated + (fx[rng.randint(frontier.size)] - rotated[j])
+                idx = _site_index(cand, L)
+                if occ[idx].any() or other[nbr[idx]].any():
+                    continue
+                n_valid += 1
+                contacts = int(occ[nbr[idx]].sum())
+                if contacts > best_contacts:
+                    best, best_contacts = cand, contacts
+                if n_valid >= int(n_try):
+                    break
+            if best is None:
+                raise PlacementError(f"could not grow cluster {g} (M={M}, N={N}, L={L})")
+            place(c, best, g)
+            c += 1
+    while c < M:
+        place_free(c, -2 - c)
+        c += 1
+    return make_state(_canonicalize_all_chains(coords, L), L, track_degrees=track_degrees)
+
+
+def compact_block_dims(chain_length: int, box_size: int) -> Tuple[int, int, int]:
+    """Block (a, b, c), a <= b <= c <= L-1, a*b*c >= N: shortest longest side, then least waste."""
+    N = int(chain_length)
+    L = int(box_size)
+    best = None
+    for c in range(1, L):
+        for b in range(1, c + 1):
+            for a in range(1, b + 1):
+                vol = a * b * c
+                if vol < N:
+                    continue
+                key = (c, vol - N, c - a, a, b)
+                if best is None or key < best[0]:
+                    best = (key, (a, b, c))
+    if best is None:
+        raise PlacementError(f"no compact block for N={N} fits in L={L}")
+    return best[1]
+
+
+def serpentine_path(a: int, b: int, c: int) -> np.ndarray:
+    """Boustrophedon Hamiltonian path through an a x b x c block, (a*b*c, 3) int64.
+
+    x snakes within each row, rows snake within each z layer and the layers
+    stack, so consecutive sites always differ by one unit lattice vector.
+    """
+    path = []
+    row = 0
+    for z in range(c):
+        ys = range(b) if z % 2 == 0 else range(b - 1, -1, -1)
+        for y in ys:
+            xs = range(a) if row % 2 == 0 else range(a - 1, -1, -1)
+            for x in xs:
+                path.append((x, y, z))
+            row += 1
+    return np.asarray(path, dtype=np.int64)
+
+
+def initialize_compact_aggregated_state(
+    n_chains: int,
+    chain_length: int,
+    box_size: int,
+    track_degrees: bool = False,
+) -> MultiChainState:
+    """Deterministic melt-density aggregate of serpentine globules (one cluster).
+
+    Every chain is the first N sites of :func:`serpentine_path` through the block
+    of :func:`compact_block_dims`; the M block slots nearest the box centre
+    (squared lattice distance of block centres, lexicographic tie-break) are
+    filled in that order.  Blocks sharing a face are in contact and the chosen
+    slot set is face-connected, so the state is one threshold-1 cluster.  The
+    blob must leave a gap of at least 2 sites to its own periodic image on every
+    axis (no contact or percolation through the boundary); otherwise
+    :class:`PlacementError`.
+    """
+    M = int(n_chains)
+    N = int(chain_length)
+    L = _check_box_size(box_size)
+    if M < 1 or N < 2:
+        raise MultiChainStateError("need n_chains >= 1 and chain_length >= 2")
+    a, b, c = compact_block_dims(N, L)
+    dims = np.array([a, b, c], dtype=np.int64)
+    n_slots = L // dims
+    slots = [(i, j, k) for i in range(int(n_slots[0])) for j in range(int(n_slots[1]))
+             for k in range(int(n_slots[2]))]
+    if len(slots) < M:
+        raise PlacementError(
+            f"only {len(slots)} compact {a}x{b}x{c} blocks fit in L={L}; need {M}")
+    offset = (L - dims * n_slots) // 2       # centre the slot grid in the box
+    half = (L - 1) / 2.0
+
+    def dist2(s):
+        cen = offset + np.array(s) * dims + (dims - 1) / 2.0
+        return float(((cen - half) ** 2).sum())
+
+    chosen = sorted(slots, key=lambda s: (dist2(s), s))[:M]
+    span = (np.max(np.array(chosen), axis=0) - np.min(np.array(chosen), axis=0) + 1) * dims
+    if np.any(span > L - 2):
+        raise PlacementError(
+            f"compact aggregate of {M} blocks {a}x{b}x{c} spans {span.tolist()} in L={L}: "
+            f"it would touch its own periodic image")
+    path = serpentine_path(a, b, c)[:N]
+    coords = np.empty((M, N, 3), dtype=np.int64)
+    for m, s in enumerate(chosen):
+        coords[m] = path + offset + np.array(s, dtype=np.int64) * dims
     return make_state(coords, L, track_degrees=track_degrees)

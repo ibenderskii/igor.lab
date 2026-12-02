@@ -1,0 +1,4 @@
+# Slurm batch scripts must keep LF line endings on every checkout (sbatch rejects
+# CRLF scripts); Python files follow the repository's autocrlf setting (CRLF on the
+# Windows working tree, which is also the Midway3 deploy convention).
+*.sbatch text eol=lf

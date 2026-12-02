@@ -82,12 +82,14 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import json
 import math
 import multiprocessing as _mp
 import os
 import random
 import sys
 import time
+import warnings
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -104,6 +106,7 @@ import multichain_moves as mvs
 import multichain_observables as obs
 import multichain_config_io as mcio
 import multichain_diagnostics as mcd
+import multichain_checkpoint as mcp
 from lattice_bending import BEND_DEFINITION
 from multichain_state import MultiChainState, ContactCounts
 
@@ -606,8 +609,14 @@ def resolve_sampler_kernel(requested, *, model_name, params, Tref, Tscale, M, N,
                            lambda_intra, lambda_inter, kappa_bend, cooperativity,
                            degree_weights, local_sweeps_per_swap=1,
                            translation_sweeps_per_swap=1, reptation_sweeps_per_swap=1,
-                           rotation_sweeps_per_swap=1, verbose=False):
-    """Return (kernel, info); ``info`` records the choice and the self-check."""
+                           rotation_sweeps_per_swap=1, verbose=False,
+                           cluster_sweeps_per_swap=0, cluster_max_step=1):
+    """Return (kernel, info); ``info`` records the choice and the self-check.
+
+    With cluster moves on, the self-check also runs (and compiles) the compiled
+    cluster block, so a failure there falls back / raises exactly like a failure
+    of the lane sweep.
+    """
     requested = str(requested)
     if requested not in SAMPLER_KERNELS:
         raise ValueError(f"--kernel must be one of {SAMPLER_KERNELS}, got {requested!r}")
@@ -626,11 +635,14 @@ def resolve_sampler_kernel(requested, *, model_name, params, Tref, Tscale, M, N,
     # compiled observables) comes back as a failed check (check["_exception"]
     # holds it); errors from the Python reference sweep propagate.  The check
     # runs once, before any sampling.
+    cluster_kw = ({} if int(cluster_sweeps_per_swap) <= 0 else
+                  dict(n_cluster_sweeps=int(cluster_sweeps_per_swap),
+                       cluster_max_step=int(cluster_max_step)))
     check = mck.selfcheck(
         sys.modules[__name__], model_name, params, Tref, Tscale, int(M), int(N), int(L),
         list(np.asarray(Ts, dtype=float)), lambda_intra, lambda_inter, kappa_bend,
         cooperativity, degree_weights, local_sweeps_per_swap, translation_sweeps_per_swap,
-        reptation_sweeps_per_swap, rotation_sweeps_per_swap)
+        reptation_sweeps_per_swap, rotation_sweeps_per_swap, **cluster_kw)
     exc = check.pop("_exception", None)
     info["selfcheck"] = check
     if not check.get("ok"):
@@ -667,8 +679,14 @@ def mc_sweep(
     cooperativity: str = DEFAULT_COOPERATIVITY,
     degree_weights=DEFAULT_DEGREE_WEIGHTS,
     kernel: str = "python",
+    n_cluster_sweeps: int = 0, cluster_max_step: int = 1,
 ) -> None:
     """Run one lane's local + translation + reptation + rotation proposals in place.
+
+    With ``n_cluster_sweeps`` K > 0 (equilibration v2, opt-in) a block of
+    ``K * n_clusters`` rigid cluster translations (max step ``cluster_max_step``)
+    follows the rotation block; it needs the 7-row counter block.  K = 0 (the
+    default) draws nothing extra, so the historical sweep is unchanged.
 
     For saturating_cooperative_contact under the default ``cooperativity=
     "global"`` rule, the contact contribution is the exact difference
@@ -697,6 +715,12 @@ def mc_sweep(
     """
     # Environment-controlled contact debugging works even without the CLI flag.
     debug_contacts = bool(debug_contacts or mcc.DEBUG_CONTACTS)
+    n_cluster_sweeps = int(n_cluster_sweeps)
+    if n_cluster_sweeps < 0:
+        raise ValueError("n_cluster_sweeps must be >= 0")
+    if n_cluster_sweeps > 0:  # fail before any move, identically for both kernels
+        cluster_max_step = mvs.validate_cluster_max_step(cluster_max_step, state.box_size)
+        mvs.check_cluster_counters(counters)
     b = remd.reduced_bias(model_name, params, float(temperature), Tref, Tscale)
     li = float(lambda_intra)
     lin = float(lambda_inter)
@@ -758,7 +782,8 @@ def mc_sweep(
             state, counters, rng, n_local=int(n_local), n_translation=int(n_translation),
             n_reptation=int(n_reptation), n_rotation=int(n_rotation), path=path, kind=kind,
             b=float(b), kappa=float(kappa), A0=float(A0), q_sat=float(q_sat), n_f=n_f,
-            li=li, lin=lin, cs=float(contact_scale), kb=kb, gtab=gtab, equal_w=equal_w)
+            li=li, lin=lin, cs=float(contact_scale), kb=kb, gtab=gtab, equal_w=equal_w,
+            n_cluster_sweeps=n_cluster_sweeps, cluster_max_step=cluster_max_step)
         return
     if kernel not in ("python", "numba"):
         raise ValueError(f"unresolved sampler kernel {kernel!r}")
@@ -847,6 +872,9 @@ def mc_sweep(
         _attempt(mvs.propose_reptation(state, rng))
     for _ in range(int(n_rotation)):
         _attempt(mvs.propose_chain_rotation(state, rng))
+    if n_cluster_sweeps > 0:
+        mvs.cluster_translation_block(state, counters, rng, n_cluster_sweeps,
+                                      cluster_max_step, debug=debug_contacts)
 
 
 # ---------------------------------------------------------------------------
@@ -894,6 +922,11 @@ class MultiReplica:
     init_m_inter: int = 0
     init_mean_chain_rg_lattice: float = 0.0  # lattice units (rg_scale applied downstream)
     init_largest_cluster_size: int = 0
+    # Initial-state kind (equilibration v2): "dispersed", "aggregated",
+    # "aggregated-compact" or "init_from"; reported only when not all dispersed.
+    init_kind: str = "dispersed"
+    # Cycles between recorded observables (--observable-stride; 1 = every cycle).
+    obs_stride: int = 1
 
     def local_acceptance_rate(self) -> float:
         c = np.asarray(self.move_counters, dtype=np.int64)
@@ -922,6 +955,14 @@ class MultiReplica:
         acc = int(c[idx, 3])
         return acc / prop if prop else float("nan")
 
+    def cluster_acceptance_rate(self) -> float:
+        """Accepted / proposed cluster translations (NaN without the cluster row)."""
+        c = np.asarray(self.move_counters, dtype=np.int64)
+        idx = mvs.CLUSTER_MOVE_INDEX
+        if c.shape[0] <= idx or not int(c[idx, 0]):
+            return float("nan")
+        return int(c[idx, 3]) / int(c[idx, 0])
+
 
 # ---------------------------------------------------------------------------
 # Worker (top-level, pickleable under Windows 'spawn')
@@ -936,21 +977,24 @@ def evolve_lane_worker(
     lambda_intra: float, lambda_inter: float, kappa_bend: float, seed: int,
     debug_contacts: bool, cooperativity: str = DEFAULT_COOPERATIVITY,
     degrees: np.ndarray = None, degree_weights=DEFAULT_DEGREE_WEIGHTS,
-    kernel: str = "python",
+    kernel: str = "python", n_cluster_sweeps: int = 0, cluster_max_step: int = 1,
+    obs_spec=None,
 ) -> Tuple[np.ndarray, Tuple[int, int], np.ndarray, int, np.ndarray, np.ndarray]:
     """Evolve one lane for a cycle without transferring trajectories.
 
-    The occupancy map is rebuilt from coordinates inside the worker, so only the
-    bounded coordinate array, the two cached counts, the cached bend count, the
-    per-chain intrachain cache, the optional per-bead degree cache, and the small
-    move-counter block cross the process boundary (no growing trajectory lists,
-    no shared mutable occupancy).  These caches are carried exactly like the
-    aggregate counts so serial and multiprocessing runs stay bit-identical.
+    Only the bounded coordinate array, the two cached counts, the cached bend
+    count, the per-chain intrachain cache, the optional per-bead degree cache, and
+    the small move-counter block cross the process boundary (no growing trajectory
+    lists, no shared mutable occupancy; the occupancy map is rebuilt lazily from
+    the coordinates only if the Python kernel needs it).  These caches are carried
+    exactly like the aggregate counts so serial and multiprocessing runs stay
+    bit-identical.  With ``obs_spec`` (the arguments of
+    :func:`_lane_structural_observables` after the state) the lane's state-only
+    observables are computed here, in parallel, and appended to the result.
     """
     coords = np.asarray(coords_unwrapped, dtype=np.int64).copy()
-    site_owner = mcs.build_site_owner(coords, box_size)
     state = MultiChainState(
-        coords_unwrapped=coords, site_owner=site_owner,
+        coords_unwrapped=coords, site_owner=None,
         counts=ContactCounts.from_tuple(counts_tuple), box_size=int(box_size),
         n_bend=int(n_bend),
         intra_contacts_by_chain=np.asarray(intra_by_chain, dtype=np.int64).copy(),
@@ -962,9 +1006,205 @@ def evolve_lane_worker(
              n_reptation=n_reptation, n_rotation=n_rotation,
              debug_contacts=debug_contacts, kappa_bend=kappa_bend,
              cooperativity=cooperativity, degree_weights=degree_weights,
-             kernel=kernel)
-    return (state.coords_unwrapped, state.counts.as_tuple(), counters,
-            int(state.n_bend), state.intra_contacts_by_chain, state.degrees)
+             kernel=kernel, n_cluster_sweeps=n_cluster_sweeps,
+             cluster_max_step=cluster_max_step)
+    out = (state.coords_unwrapped, state.counts.as_tuple(), counters,
+           int(state.n_bend), state.intra_contacts_by_chain, state.degrees)
+    if obs_spec is None:
+        return out
+    return out + (_lane_structural_observables(state, *obs_spec),)
+
+
+# Keys of obs.cycle_observables that the cycle loop records.
+_RECORDED_CYC_KEYS = (
+    "m_intra", "m_inter", "m_total", "f_inter", "mean_chain_rg_lattice",
+    "mean_chain_rg2_lattice", "per_chain_rg_lattice", "std_chain_rg_lattice",
+    "largest_cluster_size", "largest_cluster_fraction", "n_clusters",
+    "dc_lattice", "dc_over_L")
+
+
+def _lane_structural_observables(state: MultiChainState, cluster_contact_threshold: int,
+                                 kernel: str, track_degrees: bool, coop_q_sat: float,
+                                 degree_weights):
+    """Every recorded per-cycle observable that is a pure function of the STATE.
+
+    Returns ``(cyc, coord, S)``: the recorded :func:`obs.cycle_observables` keys,
+    the :func:`obs.split_degree_summary` of the per-bead degrees (cached for
+    local-rule runs, else one oracle pass -- compiled when ``kernel`` is numba),
+    and the local cooperative sum S (local-rule runs; else None).  Nothing here
+    depends on the lane temperature, so the bundle is computed right after the
+    lane sweep (in a worker when running in parallel) and travels with its state
+    through the swaps; the main process adds the temperature-dependent terms.
+    """
+    mck = _kernel_module() if kernel == "numba" else None
+    cyc = obs.cycle_observables(
+        state, cluster_contact_threshold,
+        pair_counts=(mck.interchain_pair_counts(state) if mck is not None else None))
+    degrees = (state.degrees if state.degrees is not None
+               else (mck.contact_degrees_split(state) if mck is not None
+                     else mcc.contact_degrees_split(state)))
+    coord = obs.split_degree_summary(degrees, state.n_chains, state.chain_length)
+    S = (mcc.cooperative_sum_from_joint(coord["joint"], coop_q_sat, degree_weights)
+         if track_degrees else None)
+    return {k: cyc[k] for k in _RECORDED_CYC_KEYS}, coord, S
+
+
+# Per-lane recorded trajectories: (attribute, dtype, rank).  A checkpoint stores
+# each as one array and restores the Python list (1-D: Python ints / floats via
+# tolist; 2-D: one ndarray row per record), exactly what the cycle loop builds.
+TRAJECTORY_FIELDS = (
+    ("u_traj", np.float64, 1), ("eeff_traj", np.float64, 1),
+    ("m_intra_traj", np.int64, 1), ("m_inter_traj", np.int64, 1),
+    ("f_inter_traj", np.float64, 1), ("rg_traj", np.float64, 1),
+    ("rg2_traj", np.float64, 1), ("per_chain_rg_traj", np.float64, 2),
+    ("std_chain_rg_traj", np.float64, 1), ("lcs_traj", np.int64, 1),
+    ("lcf_traj", np.float64, 1), ("n_clusters_traj", np.int64, 1),
+    ("dc_lattice_traj", np.float64, 1), ("dc_over_L_traj", np.float64, 1),
+    ("n_bend_traj", np.int64, 1), ("degree_hist_traj", np.int64, 2),
+    ("coop_sum_traj", np.float64, 1), ("u_linear_traj", np.float64, 1),
+    ("u_coop_traj", np.float64, 1),
+)
+
+# How the last run_remd_multichain call ended (next cycle, early stop, resume
+# provenance, burn-in window exactness, final walker maps).  Like
+# LAST_SAMPLER_INFO, it keeps the 4-tuple return of run_remd_multichain intact.
+LAST_RUN_INFO: dict = {}
+
+
+def _traj_array(values, dtype, rank: int, width: int) -> np.ndarray:
+    a = np.asarray(values, dtype=dtype)
+    return a.reshape(-1) if rank == 1 else a.reshape(-1, width)
+
+
+def _checkpoint_items(replicas, *, next_cycle, n_cycles, base_seed, swap_props, swap_accs,
+                      lane_walker, walker_lane, walker_lane_history, obs_stride, M, N, L, Ts):
+    """(name, array-or-callable) items of the full run state at a cycle boundary.
+
+    Large per-lane arrays are callables so multichain_checkpoint.write_npz_atomic
+    materializes one at a time.  Key names ``temperatures``, ``swap_props``,
+    ``swap_accs`` and ``next_cycle`` are also read by optimize_ladder.py --window.
+    """
+    yield "next_cycle", np.int64(next_cycle)
+    yield "n_cycles_at_write", np.int64(n_cycles)
+    yield "base_seed", np.int64(base_seed)
+    yield "observable_stride", np.int64(obs_stride)
+    yield "M", np.int64(M)
+    yield "N", np.int64(N)
+    yield "L", np.int64(L)
+    yield "temperatures", np.asarray(Ts, dtype=np.float64)
+    yield "swap_props", np.array(swap_props, dtype=np.int64)
+    yield "swap_accs", np.array(swap_accs, dtype=np.int64)
+    yield "lane_walker", np.array(lane_walker, dtype=np.int64)
+    yield "walker_lane", np.array(walker_lane, dtype=np.int64)
+    yield "walker_lane_history", np.ascontiguousarray(walker_lane_history[:next_cycle])
+    yield "coord_start_cycle", np.int64(replicas[0].coord_start_cycle if replicas else 0)
+    for k, rep in enumerate(replicas):
+        s = rep.state
+        yield mcp.lane_key(k, "coords"), s.coords_unwrapped
+        yield mcp.lane_key(k, "counts"), np.array(s.counts.as_tuple(), dtype=np.int64)
+        yield mcp.lane_key(k, "n_bend"), np.int64(s.n_bend)
+        yield mcp.lane_key(k, "intra_by_chain"), s.intra_contacts_by_chain
+        if s.degrees is not None:
+            yield mcp.lane_key(k, "degrees"), s.degrees
+        yield mcp.lane_key(k, "move_counters"), rep.move_counters
+        yield mcp.lane_key(k, "coord_joint"), rep.coord_joint
+        yield mcp.lane_key(k, "coord_k_intra_by_position"), rep.coord_k_intra_by_position
+        yield mcp.lane_key(k, "coord_k_inter_by_position"), rep.coord_k_inter_by_position
+        yield mcp.lane_key(k, "coord_n_post"), np.int64(rep.coord_n_post)
+        yield mcp.lane_key(k, "init_seed"), np.int64(rep.init_seed)
+        yield mcp.lane_key(k, "init_m_intra"), np.int64(rep.init_m_intra)
+        yield mcp.lane_key(k, "init_m_inter"), np.int64(rep.init_m_inter)
+        yield (mcp.lane_key(k, "init_mean_chain_rg_lattice"),
+               np.float64(rep.init_mean_chain_rg_lattice))
+        yield mcp.lane_key(k, "init_largest_cluster_size"), np.int64(rep.init_largest_cluster_size)
+        yield mcp.lane_key(k, "init_kind"), mcp.string_array(rep.init_kind)
+        for attr, dtype, rank in TRAJECTORY_FIELDS:
+            width = M if attr == "per_chain_rg_traj" else 7
+            yield mcp.lane_key(k, attr), (
+                lambda v=getattr(rep, attr), d=dtype, r=rank, w=width: _traj_array(v, d, r, w))
+
+
+def _final_state_items(replicas, *, cycles_done, n_cycles, lane_walker, walker_lane,
+                       M, N, L, Ts, fingerprint):
+    """Lane states only (no trajectories): warm-start source and completion marker.
+
+    Independent of worker count, kernel and paths, so serial and parallel runs
+    write the same bytes.
+    """
+    yield "kind", mcp.string_array(mcp.FINAL_STATE_KIND)
+    yield "format_version", np.int64(mcp.FINAL_STATE_FORMAT_VERSION)
+    yield "fingerprint", mcp.string_array(fingerprint)
+    yield "M", np.int64(M)
+    yield "N", np.int64(N)
+    yield "L", np.int64(L)
+    yield "temperatures", np.asarray(Ts, dtype=np.float64)
+    yield "cycles_done", np.int64(cycles_done)
+    yield "n_cycles", np.int64(n_cycles)
+    yield "lane_walker", np.array(lane_walker, dtype=np.int64)
+    yield "walker_lane", np.array(walker_lane, dtype=np.int64)
+    for k, rep in enumerate(replicas):
+        s = rep.state
+        yield mcp.lane_key(k, "coords"), s.coords_unwrapped
+        yield mcp.lane_key(k, "counts"), np.array(s.counts.as_tuple(), dtype=np.int64)
+        yield mcp.lane_key(k, "n_bend"), np.int64(s.n_bend)
+        yield mcp.lane_key(k, "intra_by_chain"), s.intra_contacts_by_chain
+        if s.degrees is not None:
+            yield mcp.lane_key(k, "degrees"), s.degrees
+
+
+def _replicas_from_checkpoint(ck: dict, Ts, M: int, N: int, L: int) -> List[MultiReplica]:
+    """Rebuild every lane (state, caches, counters, trajectories, accumulators)."""
+    if (int(ck["M"]), int(ck["N"]), int(ck["L"])) != (int(M), int(N), int(L)):
+        raise mcp.CheckpointError("checkpoint M, N, L differ from the run")
+    if not np.array_equal(np.asarray(ck["temperatures"], dtype=np.float64),
+                          np.asarray(Ts, dtype=np.float64)):
+        raise mcp.CheckpointError("checkpoint temperature ladder differs from the run")
+    replicas: List[MultiReplica] = []
+    for k, T in enumerate(Ts):
+        def get(name, _k=k):
+            return ck[mcp.lane_key(_k, name)]
+        c = get("counts")
+        deg_key = mcp.lane_key(k, "degrees")
+        state = MultiChainState(
+            coords_unwrapped=np.array(get("coords"), dtype=np.int64), site_owner=None,
+            counts=ContactCounts(int(c[0]), int(c[1])), box_size=int(L),
+            n_bend=int(get("n_bend")),
+            intra_contacts_by_chain=np.array(get("intra_by_chain"), dtype=np.int64),
+            degrees=np.array(ck[deg_key], dtype=np.int64) if deg_key in ck else None)
+        mcs.validate_state(state, check_contacts=True)  # the caches must equal a recount
+        rep = MultiReplica(T=float(T), state=state,
+                           move_counters=np.array(get("move_counters"), dtype=np.int64))
+        for attr, dtype, rank in TRAJECTORY_FIELDS:
+            arr = np.asarray(get(attr), dtype=dtype)
+            setattr(rep, attr, arr.tolist() if rank == 1 else [row.copy() for row in arr])
+        rep.coord_start_cycle = int(ck["coord_start_cycle"])
+        rep.coord_n_post = int(get("coord_n_post"))
+        rep.coord_joint = np.array(get("coord_joint"), dtype=np.int64)
+        rep.coord_k_intra_by_position = np.array(get("coord_k_intra_by_position"), dtype=np.int64)
+        rep.coord_k_inter_by_position = np.array(get("coord_k_inter_by_position"), dtype=np.int64)
+        rep.init_seed = int(get("init_seed"))
+        rep.init_m_intra = int(get("init_m_intra"))
+        rep.init_m_inter = int(get("init_m_inter"))
+        rep.init_mean_chain_rg_lattice = float(get("init_mean_chain_rg_lattice"))
+        rep.init_largest_cluster_size = int(get("init_largest_cluster_size"))
+        rep.init_kind = str(get("init_kind")[()])
+        rep.obs_stride = int(ck["observable_stride"])
+        replicas.append(rep)
+    return replicas
+
+
+def coord_window_start(n_cycles: int, burnin_frac: float, stride: int = 1) -> int:
+    """First cycle of the post-burn-in window shared by every consumer.
+
+    With observables recorded every ``stride`` cycles there are
+    ``ceil(n_cycles / stride)`` records; compute_statistics, the bend fraction
+    and the diagnostics drop the first ``s = floor(n_records * burnin_frac)``,
+    i.e. the cycles before ``s * stride``.  For stride 1 this is
+    ``floor(n_cycles * burnin_frac)``, the historical value.
+    """
+    k = int(stride)
+    n_records = -(-int(n_cycles) // k)
+    return obs._post_burnin(n_records, burnin_frac) * k
 
 
 def _lane_seed(base_seed: int, cycle: int, lane: int) -> int:
@@ -985,27 +1225,94 @@ def _init_lane_seed(base_seed: int, lane: int) -> int:
     return int(base_seed) + INITIALIZATION_SEED_STRIDE * int(lane)
 
 
+INIT_STATES = ("dispersed", "aggregated", "aggregated-compact", "mixed")
+
+
+def _lane_init_kinds(Ts, init_state: str, init_aggregated_above=None) -> List[str]:
+    """Per-lane initial-state kind for ``--init-state`` (``mixed``: T >= T* aggregated)."""
+    if init_state not in INIT_STATES:
+        raise ValueError(f"init_state must be one of {INIT_STATES}, got {init_state!r}")
+    Ts = [float(t) for t in Ts]
+    if init_state == "mixed":
+        if init_aggregated_above is None:
+            raise ValueError("--init-state mixed requires --init-aggregated-above")
+        tstar = float(init_aggregated_above)
+        if not (min(Ts) <= tstar <= max(Ts)):
+            raise ValueError(
+                f"--init-aggregated-above {tstar:g} lies outside the ladder "
+                f"[{min(Ts):g}, {max(Ts):g}]")
+        return ["aggregated" if T >= tstar else "dispersed" for T in Ts]
+    if init_aggregated_above is not None:
+        raise ValueError("--init-aggregated-above applies only to --init-state mixed")
+    return [init_state] * len(Ts)
+
+
+def _init_lane_state(kind: str, M: int, N: int, L: int, seed: int,
+                     track_degrees: bool) -> MultiChainState:
+    """Build one lane's starting state (top level: runs in pool workers too)."""
+    if kind == "dispersed":
+        return mcs.initialize_dispersed_state(M, N, L, seed=seed, track_degrees=track_degrees)
+    if kind == "aggregated":
+        return mcs.initialize_aggregated_state(M, N, L, seed=seed, track_degrees=track_degrees)
+    if kind == "aggregated-compact":
+        return mcs.initialize_compact_aggregated_state(M, N, L, track_degrees=track_degrees)
+    raise ValueError(f"unknown initial-state kind {kind!r}")
+
+
 def _build_independent_replicas(
     Ts: np.ndarray, M: int, N: int, L: int, base_seed: int,
     cluster_contact_threshold: int, track_degrees: bool = False,
+    init_state: str = "dispersed", init_aggregated_above=None, init_states=None,
+    cluster_counters: bool = False, executor=None,
 ) -> List[MultiReplica]:
     """One independently initialized :class:`MultiReplica` per temperature lane.
 
     Each lane is grown from its own deterministic seed so REMD walkers do not all
     start from a single shared configuration.  Per-lane initial observables are
-    recorded on the replica for the run summary.  This runs in the main process
-    only, so serial and multiprocessing runs share identical starting states.
+    recorded on the replica for the run summary.  Starting states are a pure
+    function of (seed, lane, init options), so serial and multiprocessing runs
+    share identical starting states; ``executor`` only parallelizes building them.
+
+    ``init_state`` selects dispersed (default, unchanged), ``aggregated``
+    (attach-growth, seeded per lane), ``aggregated-compact`` (deterministic
+    serpentine globules; ``init_seed`` -1) or ``mixed`` (aggregated for lanes with
+    T >= ``init_aggregated_above``).  ``init_states`` (a list of (M, N, 3) unwrapped
+    coordinate arrays, one per lane) overrides it (``--init-from``); caches are
+    rebuilt from the coordinates.  ``cluster_counters`` allocates the 7-row move
+    counter block used when cluster moves are on.
     """
+    nT = len(Ts)
+    if init_states is not None:
+        if len(init_states) != nT:
+            raise ValueError(f"init_states has {len(init_states)} lanes, need {nT}")
+        kinds = ["init_from"] * nT
+        seeds = [-1] * nT
+        states = [mcs.make_state(np.asarray(c, dtype=np.int64), L, track_degrees=track_degrees)
+                  for c in init_states]
+        for s in states:
+            if s.coords_unwrapped.shape != (M, N, 3):
+                raise ValueError(f"init state shape {s.coords_unwrapped.shape} != {(M, N, 3)}")
+            mcs.validate_state(s)
+    else:
+        kinds = _lane_init_kinds(Ts, init_state, init_aggregated_above)
+        seeds = [(-1 if kind == "aggregated-compact" else _init_lane_seed(base_seed, lane))
+                 for lane, kind in enumerate(kinds)]
+        args = [(kind, M, N, L, seed, track_degrees) for kind, seed in zip(kinds, seeds)]
+        if executor is not None and any(k != "dispersed" for k in kinds):
+            states = [f.result() for f in [executor.submit(_init_lane_state, *a) for a in args]]
+        else:
+            states = [_init_lane_state(*a) for a in args]
     replicas: List[MultiReplica] = []
     for lane, T in enumerate(Ts):
-        init_seed = _init_lane_seed(base_seed, lane)
-        state = mcs.initialize_dispersed_state(M, N, L, seed=init_seed,
-                                               track_degrees=track_degrees)
+        state = states[lane]
         clu = obs.cluster_summary(state, cluster_contact_threshold)
         rep = MultiReplica(T=float(T), state=state)
+        if cluster_counters:
+            rep.move_counters = mvs.new_move_counters(cluster=True)
         rep.coord_k_intra_by_position = np.zeros(N, dtype=np.int64)
         rep.coord_k_inter_by_position = np.zeros(N, dtype=np.int64)
-        rep.init_seed = int(init_seed)
+        rep.init_seed = int(seeds[lane])
+        rep.init_kind = str(kinds[lane])
         rep.init_m_intra = int(state.counts.intra)
         rep.init_m_inter = int(state.counts.inter)
         rep.init_mean_chain_rg_lattice = float(mcs.per_chain_rg(state).mean())
@@ -1031,6 +1338,11 @@ def run_remd_multichain(
     snapshot_writer=None, snapshot_stride: int = 1, snapshot_start_cycle: int = 0,
     degree_weights=DEFAULT_DEGREE_WEIGHTS, burnin_frac: float = 0.5,
     kernel: str = "python",
+    init_state: str = "dispersed", init_aggregated_above=None, init_states=None,
+    cluster_sweeps_per_swap: int = 0, cluster_max_step: int = 1,
+    observable_stride: int = 1,
+    resume: dict = None, checkpoint_every: int = 0, checkpoint_writer=None,
+    stop_at_cycle: int = None, deadline: float = None,
 ) -> Tuple[List[MultiReplica], np.ndarray, np.ndarray, np.ndarray]:
     """Run multi-chain REMD.
 
@@ -1045,7 +1357,35 @@ def run_remd_multichain(
     coordination accumulators, with the same index rule as
     :func:`multichain_observables.compute_statistics` (default 0.5, the CLI
     default); it never affects sampling.
+
+    ``init_state`` / ``init_aggregated_above`` / ``init_states`` choose the
+    starting states (see :func:`_build_independent_replicas`); the default
+    ``"dispersed"`` is the historical initialization, unchanged.
+
+    ``cluster_sweeps_per_swap`` K > 0 adds K * n_clusters rigid cluster
+    translations per lane and cycle (max step ``cluster_max_step``, see
+    :func:`multichain_moves.cluster_translation_block`) after the rotation block,
+    with a 7-row move-counter block; K = 0 (default) is the historical sampler.
+
+    ``observable_stride`` k records the per-cycle observables only on cycles
+    with ``cycle % k == 0`` (walker history, swaps and counters stay per cycle);
+    k = 1 (default) records every cycle, as historically.
+
+    Checkpoint / resume (equilibration v2): ``resume`` is a loaded checkpoint
+    (multichain_checkpoint.load_npz) -- the lanes, counters, trajectories,
+    accumulators, walker maps and swap counters are restored and sampling
+    continues at its ``next_cycle`` (RNG streams are per (cycle, lane), so the
+    continuation is bit-identical).  ``checkpoint_writer(next_cycle, items_fn)``,
+    when given, is called after every ``checkpoint_every``-th cycle, before an
+    early stop and at completion; ``items_fn()`` yields the run-state arrays.  The
+    loop stops early (after a checkpoint) once ``stop_at_cycle`` cycles are done or
+    ``time.perf_counter() >= deadline``.  How the call ended is reported in
+    :data:`LAST_RUN_INFO`; after an early stop the walker history returned covers
+    the cycles done.
     """
+    obs_stride = int(observable_stride)
+    if obs_stride < 1:
+        raise ValueError("observable_stride must be >= 1")
     if seed is None:
         seed = random.SystemRandom().randrange(1, 2 ** 31)
     base_seed = int(seed)
@@ -1069,6 +1409,11 @@ def run_remd_multichain(
     N = int(chain_length)
     L = int(box_size)
     nT = len(Ts)
+    n_cluster_sweeps = int(cluster_sweeps_per_swap)
+    if n_cluster_sweeps < 0:
+        raise ValueError("cluster_sweeps_per_swap must be >= 0")
+    if n_cluster_sweeps > 0:
+        cluster_max_step = mvs.validate_cluster_max_step(cluster_max_step, L)
     # Resolve the sweep kernel ("auto" runs a lockstep self-check; it uses its own
     # RNGs and states, so the run below is unaffected).  The sampled trajectory
     # does not depend on the kernel.
@@ -1079,7 +1424,8 @@ def run_remd_multichain(
         local_sweeps_per_swap=local_sweeps_per_swap,
         translation_sweeps_per_swap=translation_sweeps_per_swap,
         reptation_sweeps_per_swap=reptation_sweeps_per_swap,
-        rotation_sweeps_per_swap=rotation_sweeps_per_swap, verbose=verbose)
+        rotation_sweeps_per_swap=rotation_sweeps_per_swap, verbose=verbose,
+        cluster_sweeps_per_swap=n_cluster_sweeps, cluster_max_step=cluster_max_step)
     LAST_SAMPLER_INFO.clear()
     LAST_SAMPLER_INFO.update(kernel_info)
     n_local = int(local_sweeps_per_swap) * M * N
@@ -1087,32 +1433,117 @@ def run_remd_multichain(
     n_reptation = int(reptation_sweeps_per_swap) * M
     n_rotation = int(rotation_sweeps_per_swap) * M
 
-    # Each REMD lane begins from its OWN independently generated dispersed state
-    # (deterministic per-lane seeds); no shared starting configuration.
-    replicas = _build_independent_replicas(
-        Ts, M, N, L, base_seed, cluster_contact_threshold,
-        track_degrees=track_degrees)
-    # Coordination accumulators use exactly compute_statistics' burn-in index.
-    coord_start = obs._post_burnin(n_cycles, burnin_frac)
-    for rep in replicas:
-        rep.coord_start_cycle = int(coord_start)
-
-    swap_props = np.zeros(max(nT - 1, 0), dtype=np.int64)
-    swap_accs = np.zeros(max(nT - 1, 0), dtype=np.int64)
-    lane_walker = np.arange(nT, dtype=np.int64)   # walker currently in lane k
-    walker_lane = np.arange(nT, dtype=np.int64)   # lane of walker w
-    walker_lane_history = np.empty((n_cycles, nT), dtype=np.int32)
-
-    save_configurations = snapshot_writer is not None
-    report_every = max(1, n_cycles // 10)
-
     executor = (
         ProcessPoolExecutor(max_workers=min(n_workers, nT),
                             mp_context=_mp.get_context("spawn"))
         if n_workers > 1 else None)
 
     try:
-        for cycle in range(n_cycles):
+        if resume is None:
+            # Each REMD lane begins from its OWN independently generated state
+            # (deterministic per-lane seeds); no shared starting configuration.
+            # The pool only parallelizes building non-dispersed starting states.
+            replicas = _build_independent_replicas(
+                Ts, M, N, L, base_seed, cluster_contact_threshold,
+                track_degrees=track_degrees, init_state=init_state,
+                init_aggregated_above=init_aggregated_above, init_states=init_states,
+                cluster_counters=n_cluster_sweeps > 0, executor=executor)
+            start_cycle = 0
+        else:
+            replicas = _replicas_from_checkpoint(resume, Ts, M, N, L)
+            start_cycle = int(resume["next_cycle"])
+            if int(resume["observable_stride"]) != obs_stride:
+                raise mcp.CheckpointError("checkpoint observable stride differs")
+            if int(resume["base_seed"]) != base_seed:
+                raise mcp.CheckpointError("checkpoint seed differs")
+            if start_cycle > n_cycles:
+                raise mcp.CheckpointError(
+                    f"checkpoint is at cycle {start_cycle} > --n-cycles {n_cycles}")
+        # Coordination accumulators use exactly compute_statistics' burn-in index
+        # (in recorded samples; with an observable stride k the window starts at
+        # cycle s*k, s = floor(n_records * burnin_frac) -- floor(n_cycles *
+        # burnin_frac) for k = 1).
+        coord_start = coord_window_start(n_cycles, burnin_frac, obs_stride)
+        window_exact = True
+        if resume is not None and coord_start != int(resume["coord_start_cycle"]):
+            # --n-cycles changed: the window moved.  Exact if nothing of the new
+            # window has been sampled yet (reset the sums); otherwise keep the
+            # window already being accumulated and say so.
+            old = int(resume["coord_start_cycle"])
+            if start_cycle <= coord_start or old >= start_cycle:
+                # Nothing of the new window was sampled yet, or nothing has been
+                # accumulated at all: start the sums afresh.
+                for rep in replicas:
+                    rep.coord_joint = np.zeros((7, 7), dtype=np.int64)
+                    rep.coord_k_intra_by_position = np.zeros(N, dtype=np.int64)
+                    rep.coord_k_inter_by_position = np.zeros(N, dtype=np.int64)
+                    rep.coord_n_post = 0
+                if coord_start < start_cycle:
+                    # The new window began before the checkpoint, which never
+                    # accumulated it: the earliest cycle still available is the first
+                    # recorded cycle >= start_cycle.
+                    window_exact = False
+                    later = -(-start_cycle // obs_stride) * obs_stride
+                    warnings.warn(
+                        f"--n-cycles changed on resume: the coordination post-burn-in "
+                        f"window should start at cycle {coord_start}, but the checkpoint "
+                        f"(cycle {start_cycle}) has not accumulated it; it starts at cycle "
+                        f"{later} instead.  Only the coord_* NPZ keys are affected.",
+                        RuntimeWarning, stacklevel=2)
+                    coord_start = later
+            else:
+                window_exact = False
+                warnings.warn(
+                    f"--n-cycles changed on resume: the coordination post-burn-in window "
+                    f"would start at cycle {coord_start}, but the checkpoint (cycle "
+                    f"{start_cycle}) already accumulates from cycle {old}; keeping {old}. "
+                    f"Only the coord_* NPZ keys are affected.", RuntimeWarning, stacklevel=2)
+                coord_start = old
+        for rep in replicas:
+            rep.coord_start_cycle = int(coord_start)
+            rep.obs_stride = int(obs_stride)
+
+        if resume is None:
+            swap_props = np.zeros(max(nT - 1, 0), dtype=np.int64)
+            swap_accs = np.zeros(max(nT - 1, 0), dtype=np.int64)
+            lane_walker = np.arange(nT, dtype=np.int64)   # walker currently in lane k
+            walker_lane = np.arange(nT, dtype=np.int64)   # lane of walker w
+        else:
+            swap_props = np.array(resume["swap_props"], dtype=np.int64)
+            swap_accs = np.array(resume["swap_accs"], dtype=np.int64)
+            lane_walker = np.array(resume["lane_walker"], dtype=np.int64)
+            walker_lane = np.array(resume["walker_lane"], dtype=np.int64)
+        walker_lane_history = np.empty((n_cycles, nT), dtype=np.int32)
+        if resume is not None:
+            walker_lane_history[:start_cycle] = resume["walker_lane_history"]
+            # Everything was copied out: free the loaded arrays (they can be GBs)
+            # for the rest of the run, including the caller's reference.
+            resume.clear()
+
+        save_configurations = snapshot_writer is not None
+        report_every = max(1, n_cycles // 10)
+        obs_spec = (cluster_contact_threshold, kernel, track_degrees,
+                    coop_q_sat if track_degrees else 1.0, degree_weights)
+        t_report = time.perf_counter()
+        next_cycle = start_cycle
+        stopped = False
+
+        def items_fn(nc):
+            return _checkpoint_items(
+                replicas, next_cycle=nc, n_cycles=n_cycles, base_seed=base_seed,
+                swap_props=swap_props, swap_accs=swap_accs, lane_walker=lane_walker,
+                walker_lane=walker_lane, walker_lane_history=walker_lane_history,
+                obs_stride=obs_stride, M=M, N=N, L=L, Ts=Ts)
+
+        for cycle in range(start_cycle, n_cycles):
+            record = cycle % obs_stride == 0
+            do_snapshot = (
+                save_configurations and cycle >= snapshot_start_cycle
+                and ((cycle - snapshot_start_cycle) % snapshot_stride) == 0)
+            need_obs = record or do_snapshot
+            # State-only observables per lane, computed right after its sweep
+            # and carried with the state through the swaps below.
+            pending = [None] * nT
             if executor is not None:
                 futures = [
                     executor.submit(
@@ -1126,15 +1557,20 @@ def run_remd_multichain(
                         model_name, params, Tref, Tscale,
                         lambda_intra, lambda_inter, kappa_bend,
                         _lane_seed(base_seed, cycle, k), debug_contacts,
-                        cooperativity, replicas[k].state.degrees, degree_weights, kernel)
+                        cooperativity, replicas[k].state.degrees, degree_weights, kernel,
+                        n_cluster_sweeps, cluster_max_step,
+                        obs_spec if need_obs else None)
                     for k in range(nT)]
                 for k, fut in enumerate(futures):
+                    res = fut.result()
                     (coords, counts_tuple, counters, n_bend, intra_by_chain,
-                     degrees) = fut.result()
+                     degrees) = res[:6]
+                    if need_obs:
+                        pending[k] = res[6]
                     rep = replicas[k]
                     rep.state = MultiChainState(
                         coords_unwrapped=np.asarray(coords, dtype=np.int64),
-                        site_owner=mcs.build_site_owner(coords, L),
+                        site_owner=None,  # built lazily if a Python reader needs it
                         counts=ContactCounts.from_tuple(counts_tuple), box_size=L,
                         n_bend=int(n_bend),
                         intra_contacts_by_chain=np.asarray(
@@ -1150,7 +1586,11 @@ def run_remd_multichain(
                              n_reptation=n_reptation, n_rotation=n_rotation,
                              debug_contacts=debug_contacts, kappa_bend=kappa_bend,
                              cooperativity=cooperativity,
-                             degree_weights=degree_weights, kernel=kernel)
+                             degree_weights=degree_weights, kernel=kernel,
+                             n_cluster_sweeps=n_cluster_sweeps,
+                             cluster_max_step=cluster_max_step)
+                    if need_obs:
+                        pending[k] = _lane_structural_observables(rep.state, *obs_spec)
 
             # Even/odd adjacent swaps (temperatures fixed to lanes).  The actual
             # production swap operation is attempt_swap; the deterministic
@@ -1168,12 +1608,11 @@ def run_remd_multichain(
                     wa, wb = lane_walker[k], lane_walker[k + 1]
                     lane_walker[k], lane_walker[k + 1] = wb, wa
                     walker_lane[wa], walker_lane[wb] = k + 1, k
+                    pending[k], pending[k + 1] = pending[k + 1], pending[k]
             walker_lane_history[cycle] = walker_lane
 
-            # Observable recording (main process only).
-            do_snapshot = (
-                save_configurations and cycle >= snapshot_start_cycle
-                and ((cycle - snapshot_start_cycle) % snapshot_stride) == 0)
+            # Observable recording (main process: only the temperature-dependent
+            # terms are evaluated here).
             if do_snapshot:
                 snap_coords = np.empty((nT, M, N, 3), dtype=np.int64)
                 snap_mi = np.empty(nT, dtype=np.int64)
@@ -1183,55 +1622,46 @@ def run_remd_multichain(
                 snap_hist = np.empty((nT, 7), dtype=np.int64)
                 snap_S = np.empty(nT, dtype=np.float64)
 
-            for k, rep in enumerate(replicas):
-                cyc = obs.cycle_observables(
-                    rep.state, cluster_contact_threshold,
-                    pair_counts=(_kernel_module().interchain_pair_counts(rep.state)
-                                 if kernel == "numba" else None))
-                u = reduced_potential_state(
-                    rep.state, rep.T, model_name, params, Tref, Tscale,
-                    lambda_intra, lambda_inter, kappa_bend,
-                    cooperativity=cooperativity, degree_weights=degree_weights)
-                rep.u_traj.append(u)
-                rep.eeff_traj.append(rep.T * u)
-                rep.m_intra_traj.append(cyc["m_intra"])
-                rep.m_inter_traj.append(cyc["m_inter"])
-                rep.f_inter_traj.append(cyc["f_inter"])
-                rep.rg_traj.append(cyc["mean_chain_rg_lattice"])
-                rep.rg2_traj.append(cyc["mean_chain_rg2_lattice"])
-                rep.per_chain_rg_traj.append(
-                    np.asarray(cyc["per_chain_rg_lattice"], dtype=np.float64))
-                rep.std_chain_rg_traj.append(cyc["std_chain_rg_lattice"])
-                rep.lcs_traj.append(cyc["largest_cluster_size"])
-                rep.lcf_traj.append(cyc["largest_cluster_fraction"])
-                rep.n_clusters_traj.append(cyc["n_clusters"])
-                rep.dc_lattice_traj.append(cyc["dc_lattice"])
-                rep.dc_over_L_traj.append(cyc["dc_over_L"])
-                # Cached total bend count (O(1) read); additive supplementary
-                # observable, never alters sampling.
-                rep.n_bend_traj.append(int(rep.state.n_bend))
-                # Coordination observables (additive; never alter sampling).
-                # Per-bead split degrees come from the cache when the run tracks
-                # them, otherwise from one O(M*N) oracle pass.
-                degrees = (rep.state.degrees if rep.state.degrees is not None
-                           else (_kernel_module().contact_degrees_split(rep.state)
-                                 if kernel == "numba"
-                                 else mcc.contact_degrees_split(rep.state)))
-                coord = obs.split_degree_summary(degrees, M, N)
-                rep.degree_hist_traj.append(coord["degree_hist"])
-                if cycle >= coord_start:
-                    rep.coord_joint += coord["joint"]
-                    rep.coord_k_intra_by_position += coord["k_intra_by_position"]
-                    rep.coord_k_inter_by_position += coord["k_inter_by_position"]
-                    rep.coord_n_post += 1
-                if track_degrees:
-                    S = mcc.cooperative_sum_from_joint(
-                        coord["joint"], coop_q_sat, degree_weights)
-                    b_T = remd.reduced_bias(model_name, params, rep.T, Tref, Tscale)
-                    rep.coop_sum_traj.append(S)
-                    rep.u_linear_traj.append(
-                        coop_scale * float(b_T) * cyc["m_total"])
-                    rep.u_coop_traj.append(-coop_scale * coop_A0 * S)
+            for k, rep in (enumerate(replicas) if need_obs else ()):
+                cyc, coord, S = pending[k]
+                if record:
+                    u = reduced_potential_state(
+                        rep.state, rep.T, model_name, params, Tref, Tscale,
+                        lambda_intra, lambda_inter, kappa_bend,
+                        cooperativity=cooperativity, degree_weights=degree_weights)
+                    rep.u_traj.append(u)
+                    rep.eeff_traj.append(rep.T * u)
+                    rep.m_intra_traj.append(cyc["m_intra"])
+                    rep.m_inter_traj.append(cyc["m_inter"])
+                    rep.f_inter_traj.append(cyc["f_inter"])
+                    rep.rg_traj.append(cyc["mean_chain_rg_lattice"])
+                    rep.rg2_traj.append(cyc["mean_chain_rg2_lattice"])
+                    rep.per_chain_rg_traj.append(
+                        np.asarray(cyc["per_chain_rg_lattice"], dtype=np.float64))
+                    rep.std_chain_rg_traj.append(cyc["std_chain_rg_lattice"])
+                    rep.lcs_traj.append(cyc["largest_cluster_size"])
+                    rep.lcf_traj.append(cyc["largest_cluster_fraction"])
+                    rep.n_clusters_traj.append(cyc["n_clusters"])
+                    rep.dc_lattice_traj.append(cyc["dc_lattice"])
+                    rep.dc_over_L_traj.append(cyc["dc_over_L"])
+                    # Cached total bend count (O(1) read); additive supplementary
+                    # observable, never alters sampling.
+                    rep.n_bend_traj.append(int(rep.state.n_bend))
+                    # Coordination observables (additive; never alter sampling).
+                    # Per-bead split degrees come from the cache when the run
+                    # tracks them, otherwise from one O(M*N) oracle pass.
+                    rep.degree_hist_traj.append(coord["degree_hist"])
+                    if cycle >= coord_start:
+                        rep.coord_joint += coord["joint"]
+                        rep.coord_k_intra_by_position += coord["k_intra_by_position"]
+                        rep.coord_k_inter_by_position += coord["k_inter_by_position"]
+                        rep.coord_n_post += 1
+                    if track_degrees:
+                        b_T = remd.reduced_bias(model_name, params, rep.T, Tref, Tscale)
+                        rep.coop_sum_traj.append(S)
+                        rep.u_linear_traj.append(
+                            coop_scale * float(b_T) * cyc["m_total"])
+                        rep.u_coop_traj.append(-coop_scale * coop_A0 * S)
                 if do_snapshot:
                     snap_coords[k] = rep.state.coords_unwrapped
                     snap_mi[k] = cyc["m_intra"]
@@ -1240,7 +1670,7 @@ def run_remd_multichain(
                     snap_lcs[k] = cyc["largest_cluster_size"]
                     snap_hist[k] = coord["degree_hist"]
                     if track_degrees:
-                        snap_S[k] = rep.coop_sum_traj[-1]
+                        snap_S[k] = S
 
             if do_snapshot:
                 snapshot_writer.append(
@@ -1255,11 +1685,34 @@ def run_remd_multichain(
                 rates = " ".join(
                     f"{swap_accs[k] / swap_props[k]:.2f}" if swap_props[k] else "n/a"
                     for k in range(nT - 1))
-                print(f"  cycle {cycle + 1:>5}/{n_cycles}  swap: {rates}")
+                now = time.perf_counter()
+                print(f"  cycle {cycle + 1:>5}/{n_cycles}  swap: {rates}  "
+                      f"[{(now - t_report) / report_every:.3f} s/cycle]", flush=True)
+                t_report = now
+
+            # Cycle boundary: checkpoint / early stop (equilibration v2).
+            next_cycle = cycle + 1
+            stopped = next_cycle < n_cycles and (
+                (stop_at_cycle is not None and next_cycle >= int(stop_at_cycle))
+                or (deadline is not None and time.perf_counter() >= deadline))
+            if checkpoint_writer is not None and (
+                    stopped or next_cycle == n_cycles
+                    or (int(checkpoint_every) > 0 and next_cycle % int(checkpoint_every) == 0)):
+                checkpoint_writer(next_cycle, lambda nc=next_cycle: items_fn(nc))
+            if stopped:
+                break
     finally:
         if executor is not None:
             executor.shutdown(wait=True)
 
+    LAST_RUN_INFO.clear()
+    LAST_RUN_INFO.update(
+        next_cycle=int(next_cycle), n_cycles=int(n_cycles), stopped=bool(stopped),
+        resumed_from=(None if resume is None else int(start_cycle)),
+        coord_window_exact=bool(window_exact),
+        lane_walker=lane_walker.copy(), walker_lane=walker_lane.copy())
+    if stopped:
+        return replicas, swap_props, swap_accs, walker_lane_history[:next_cycle]
     return replicas, swap_props, swap_accs, walker_lane_history
 
 
@@ -1333,7 +1786,10 @@ def _coordination_distributions(replicas, M: int, N: int) -> dict:
     if replicas and replicas[0].coop_sum_traj:
         S_mean, S_std = [], []
         for r in replicas:
-            post = np.asarray(r.coop_sum_traj, dtype=float)[r.coord_start_cycle:]
+            # coord_start_cycle is a cycle index; records are every obs_stride cycles
+            # and coord_start_cycle is a multiple of it (coord_window_start).
+            first = int(r.coord_start_cycle) // max(1, int(r.obs_stride))
+            post = np.asarray(r.coop_sum_traj, dtype=float)[first:]
             S_mean.append(float(post.mean()) if post.size else float("nan"))
             S_std.append(float(post.std(ddof=0)) if post.size else float("nan"))
         out["coord_S_mean"] = np.array(S_mean, dtype=float)
@@ -1670,6 +2126,61 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="assert cached counts == full oracle after every accepted move")
     ap.add_argument("--no-plots", action="store_true", dest="no_plots")
     ap.add_argument("--quick-test", action="store_true", dest="quick_test")
+    # Equilibration v2 (all opt-in; the defaults reproduce the historical run).
+    eq = ap.add_argument_group("equilibration v2")
+    eq.add_argument(
+        "--init-state", choices=list(INIT_STATES), default="dispersed", dest="init_state",
+        help="starting states: 'dispersed' (historical), 'aggregated' (attach-growth: "
+             "per-lane seeded chains grown onto one cluster), 'aggregated-compact' "
+             "(deterministic melt-density serpentine globules), or 'mixed' (aggregated "
+             "for lanes with T >= --init-aggregated-above, dispersed below)")
+    eq.add_argument("--init-aggregated-above", type=float, default=None,
+                    dest="init_aggregated_above",
+                    help="temperature threshold for --init-state mixed (inside the ladder)")
+    eq.add_argument(
+        "--cluster-sweeps-per-swap", type=int, default=0, dest="cluster_sweeps_per_swap",
+        help="K > 0 enables rigid cluster translations: after the rotation block, "
+             "K * n_clusters attempts per lane and cycle, each translating one uniformly "
+             "chosen threshold-1 cluster (chains linked by interchain contacts) by a "
+             "random displacement; moves that overlap or touch another chain are "
+             "rejected, the rest are accepted (no energy change). 0 = off")
+    eq.add_argument(
+        "--cluster-max-step", type=int, default=1, dest="cluster_max_step",
+        help="cluster displacement: 1 = the six unit lattice vectors; D >= 2 = uniform "
+             "in [-D, D]^3 without 0 (requires D <= (L-1)//2)")
+    eq.add_argument(
+        "--observable-stride", type=int, default=1, dest="observable_stride",
+        help="record the per-cycle observables every k cycles (cycles with "
+             "cycle %% k == 0); swaps, walker history and move counters stay per "
+             "cycle. 1 = every cycle (historical). Use >= 10 for long M >= 64 runs: "
+             "memory and checkpoint size scale with the number of records")
+    eq.add_argument(
+        "--checkpoint-every", type=int, default=0, dest="checkpoint_every",
+        help="write <prefix>_checkpoint.npz (full run state, atomic) every C cycles, "
+             "at a --max-wall-hours stop and at completion; 0 = off")
+    eq.add_argument(
+        "--resume", action="store_true",
+        help="continue from <prefix>_checkpoint.npz up to --n-cycles (which may be "
+             "larger than before).  Every other sampling argument must be unchanged "
+             "(checked by fingerprint); the continuation is bit-identical")
+    eq.add_argument(
+        "--max-wall-hours", type=float, default=None, dest="max_wall_hours",
+        help="after this many hours (from process start) write a checkpoint and exit "
+             "with code 3 (resume with --resume); e.g. 35 under a 36 h Slurm limit")
+    eq.add_argument("--stop-at-cycle", type=int, default=None, dest="stop_at_cycle",
+                    help=argparse.SUPPRESS)  # tests: stop (exit 3) once N cycles are done
+    eq.add_argument(
+        "--init-from", type=str, default=None, dest="init_from",
+        help="start every lane from a saved state (a <prefix>_checkpoint.npz or "
+             "<prefix>_final_state.npz with the same M, N, L): each lane takes the saved "
+             "lane of nearest temperature")
+    eq.add_argument(
+        "--allow-code-change", action="store_true", dest="allow_code_change",
+        help="--resume even though the sampler source changed since the checkpoint")
+    eq.add_argument(
+        "--print-fingerprint", action="store_true", dest="print_fingerprint",
+        help="print the run's argument fingerprint (the 'fingerprint' key of its "
+             "checkpoint and final state) and exit without sampling")
     return ap
 
 
@@ -1716,13 +2227,40 @@ def _validate_cli(args) -> None:
         raise ValueError("--diagnostic-trajectories requires --diagnostics")
     if args.configuration_path is not None and not args.save_configurations:
         raise ValueError("--configuration-path requires --save-configurations")
+    if args.cluster_sweeps_per_swap < 0:
+        raise ValueError("--cluster-sweeps-per-swap must be >= 0")
+    if args.cluster_max_step != 1 and args.cluster_sweeps_per_swap == 0:
+        raise ValueError("--cluster-max-step requires --cluster-sweeps-per-swap > 0")
+    if args.cluster_sweeps_per_swap > 0:
+        mvs.validate_cluster_max_step(args.cluster_max_step, args.box_size)
+    if args.observable_stride < 1:
+        raise ValueError("--observable-stride must be >= 1")
+    if args.checkpoint_every < 0:
+        raise ValueError("--checkpoint-every must be >= 0")
+    if args.max_wall_hours is not None and not (math.isfinite(args.max_wall_hours)
+                                                and args.max_wall_hours > 0):
+        raise ValueError("--max-wall-hours must be positive")
+    if args.stop_at_cycle is not None and args.stop_at_cycle < 1:
+        raise ValueError("--stop-at-cycle must be >= 1")
+    if args.save_configurations and (
+            args.checkpoint_every > 0 or args.resume or args.max_wall_hours is not None
+            or args.stop_at_cycle is not None):
+        raise ValueError(
+            "--save-configurations cannot be combined with --checkpoint-every, --resume, "
+            "--max-wall-hours or --stop-at-cycle: the HDF5 snapshot writer cannot append "
+            "to its file after a restart")
+    if args.init_from is not None and args.init_state != "dispersed":
+        raise ValueError("--init-from replaces --init-state; do not combine it with "
+                         f"--init-state {args.init_state}")
 
 
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
-def main(argv=None) -> None:
+def main(argv=None) -> int:
+    """CLI entry point; returns the process exit code (0 complete, 3 checkpointed)."""
+    t_process = time.perf_counter()  # --max-wall-hours counts from here
     args = build_arg_parser().parse_args(argv)
     if args.quick_test:
         run_quick_test()
@@ -1733,6 +2271,7 @@ def main(argv=None) -> None:
     # Final guard: the resolved ladder must be 1-D, >= 2 entries, finite,
     # positive, and strictly increasing regardless of how it was produced.
     Ts = remd.validate_temperature_ladder(Ts)
+    _lane_init_kinds(Ts, args.init_state, args.init_aggregated_above)  # reject early
     (model_name, model_params, param_names, Tref, Tscale,
      parameter_source, fit_summary_json) = remd.resolve_model_params(args, Ts)
 
@@ -1806,6 +2345,61 @@ def main(argv=None) -> None:
 
     Path(args.out_prefix).parent.mkdir(parents=True, exist_ok=True)
 
+    # Equilibration v2: warm start, resume, checkpoint writer, wall-time budget.
+    checkpoint_path = f"{args.out_prefix}_checkpoint.npz"
+    final_state_path = f"{args.out_prefix}_final_state.npz"
+    resume_payload = mcp.load_npz(_require_checkpoint(checkpoint_path)) if args.resume else None
+    init_states, init_from_sha = None, None
+    stored = None  # configuration recorded by this prefix's run, when it matters
+    if args.init_from is not None and resume_payload is not None:
+        stored = _stored_config(resume_payload)
+    elif args.init_from is not None and args.print_fingerprint \
+            and os.path.isfile(checkpoint_path):
+        stored = _stored_config(
+            {"config_json": mcp.read_npz_key(checkpoint_path, "config_json")})
+    if stored is not None:
+        # The lanes come from the checkpoint; the warm-start source is not reread
+        # (it may have moved or changed since).  Its recorded hash enters the
+        # fingerprint; a different --init-from path still makes it differ.
+        init_from_sha = (stored.get("init_from_sha256")
+                         if stored.get("init_from") == args.init_from else None)
+    elif args.init_from is not None and args.print_fingerprint:
+        init_from_sha = mcp.file_sha256(args.init_from)
+    elif args.init_from is not None:
+        init_from_sha = mcp.file_sha256(args.init_from)
+        saved_Ts, saved_coords = mcp.read_lane_states(args.init_from, M, N, L)
+        lane_map = mcp.nearest_lane_map(saved_Ts, Ts)
+        init_states = [saved_coords[j] for j in lane_map]
+        print(f"Initial states from {args.init_from}: lane <- saved lane {lane_map}")
+    fp_config = _fingerprint_config(args, Ts, model_name, model_params, Tref, Tscale,
+                                    kappa_bend, cooperativity, degree_weights, init_from_sha)
+    fingerprint = mcp.fingerprint(fp_config)
+    if args.print_fingerprint:
+        print(fingerprint)
+        return 0
+    if resume_payload is not None:
+        _check_resume_checkpoint(resume_payload, checkpoint_path, fp_config, fingerprint, args)
+        print(f"Resuming {checkpoint_path} at cycle {int(resume_payload['next_cycle'])} "
+              f"of {args.n_cycles}")
+    checkpoint_writer = None
+    if args.checkpoint_every > 0 or args.max_wall_hours is not None \
+            or args.stop_at_cycle is not None:
+        mcp.remove_stale_temporaries(checkpoint_path)
+        header = [("kind", mcp.string_array(mcp.CHECKPOINT_KIND)),
+                  ("format_version", np.int64(mcp.CHECKPOINT_FORMAT_VERSION)),
+                  ("fingerprint", mcp.string_array(fingerprint)),
+                  ("config_json", mcp.string_array(mcp.canonical_json(fp_config))),
+                  ("code_hash", mcp.string_array(mcp.code_hash()))]
+
+        def checkpoint_writer(next_cycle, items_fn):
+            t = time.perf_counter()
+            mcp.write_npz_atomic(checkpoint_path, list(header) + list(items_fn()))
+            print(f"  [checkpoint] cycle {next_cycle} -> {checkpoint_path} "
+                  f"({time.perf_counter() - t:.1f} s)", flush=True)
+    mcp.remove_stale_temporaries(final_state_path)
+    deadline = (None if args.max_wall_hours is None
+                else t_process + 3600.0 * float(args.max_wall_hours))
+
     snapshot_writer = None
     configuration_path = None
     if args.save_configurations:
@@ -1839,7 +2433,14 @@ def main(argv=None) -> None:
             debug_contacts=args.debug_contacts,
             snapshot_writer=snapshot_writer, snapshot_stride=args.snapshot_stride,
             degree_weights=degree_weights, burnin_frac=args.burnin_frac,
-            kernel=args.kernel)
+            kernel=args.kernel, init_state=args.init_state,
+            init_aggregated_above=args.init_aggregated_above,
+            cluster_sweeps_per_swap=args.cluster_sweeps_per_swap,
+            cluster_max_step=args.cluster_max_step,
+            observable_stride=args.observable_stride,
+            init_states=init_states, resume=resume_payload,
+            checkpoint_every=args.checkpoint_every, checkpoint_writer=checkpoint_writer,
+            stop_at_cycle=args.stop_at_cycle, deadline=deadline)
         if snapshot_writer is not None:
             snapshot_writer.update_metadata({
                 "end_time": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())})
@@ -1848,6 +2449,13 @@ def main(argv=None) -> None:
         if snapshot_writer is not None:
             snapshot_writer.close()
     wall = time.perf_counter() - t0
+    run_info = dict(LAST_RUN_INFO)
+    if run_info["stopped"] or (deadline is not None and time.perf_counter() >= deadline):
+        print(f"STOPPED after cycle {run_info['next_cycle']} of {args.n_cycles} "
+              f"({'stop requested' if args.stop_at_cycle is not None else 'wall-time budget'}); "
+              f"checkpoint {checkpoint_path} written.  Rerun the same command with --resume "
+              f"to continue; outputs are written when the run completes.", flush=True)
+        return EXIT_CHECKPOINTED
 
     results = summarize_results(replicas, Ts, args.burnin_frac, args.rg_scale)
     dist = build_run_distributions(replicas, Ts, burnin_frac=args.burnin_frac,
@@ -1866,12 +2474,26 @@ def main(argv=None) -> None:
         parameter_source=parameter_source, fit_summary_json=fit_summary_json,
         kappa_bend=kappa_bend, fit_chain_length=fit_chain_length,
         cooperativity=cooperativity, degree_weights=degree_weights)
+    if any(r.init_kind != "dispersed" for r in replicas) or args.init_state != "dispersed":
+        # additive v2 provenance, absent from classic (dispersed-start) runs
+        dist["lane_init_kinds"] = np.array([str(r.init_kind) for r in replicas])
+    if _cluster_moves_on(args):
+        dist["cluster_sweeps_per_swap"] = int(args.cluster_sweeps_per_swap)
+        dist["cluster_max_step"] = int(args.cluster_max_step)
+    if args.observable_stride != 1:
+        # Per-cycle arrays (coord_degree_hist, n_bends, ...) are then per RECORD
+        # (cycles 0, k, 2k, ...); the window's record index is start_cycle // k.
+        dist["observable_stride"] = int(args.observable_stride)
+        dist["coord_post_burnin_start_record"] = (
+            dist["coord_post_burnin_start_cycle"] // int(args.observable_stride))
+    move_names = (tuple(mvs.MOVE_TYPES) + (mvs.CLUSTER_MOVE_NAME,)
+                  if _cluster_moves_on(args) else mvs.MOVE_TYPES)
 
     out_files = {
         "results_csv": mcio.save_results_csv(results, args.out_prefix),
         "swap_rates_csv": mcio.save_swap_csv(swap_props, swap_accs, Ts, args.out_prefix),
         "move_acceptance_csv": mcio.save_move_acceptance_csv(
-            [r.move_counters for r in replicas], mvs.MOVE_TYPES, Ts, args.out_prefix),
+            [r.move_counters for r in replicas], move_names, Ts, args.out_prefix),
         "distributions_npz": mcio.save_distributions_npz(dist, args.out_prefix),
     }
     if configuration_path is not None:
@@ -1884,11 +2506,14 @@ def main(argv=None) -> None:
     if args.diagnostics:
         diagnostics = mcd.compute_multichain_diagnostics(
             replicas, swap_props, swap_accs, walker_hist, Ts,
-            burnin_frac=args.burnin_frac, rg_scale=args.rg_scale)
+            burnin_frac=args.burnin_frac, rg_scale=args.rg_scale,
+            **({"cluster": True} if _cluster_moves_on(args) else {}),
+            observable_stride=args.observable_stride)
         diag_files = mcd.save_all_diagnostics(
             diagnostics, replicas, walker_hist, Ts, out_prefix=args.out_prefix,
             burnin_frac=args.burnin_frac, rg_scale=args.rg_scale,
-            save_trajectories=args.diagnostic_trajectories)
+            save_trajectories=args.diagnostic_trajectories,
+            observable_stride=args.observable_stride)
         out_files.update(diag_files)
         nwarn = len(diagnostics["warnings"])
         print(f"Diagnostics: {nwarn} warning(s)"
@@ -1907,9 +2532,30 @@ def main(argv=None) -> None:
         fit_chain_length, cooperativity)
     # Implementation provenance (kernel, self-check); the data do not depend on it.
     run_summary["sampler_implementation"] = dict(LAST_SAMPLER_INFO)
+    v2_block = _equilibration_v2_summary(args, replicas)
+    if v2_block is None and run_info["resumed_from"] is not None:
+        # A resumed run always records it (and an inexact window), flags or not.
+        v2_block = {"lane_init_kinds": [str(r.init_kind) for r in replicas]}
+    if v2_block is not None:
+        v2_block["final_state_npz"] = final_state_path
+        if checkpoint_writer is not None:
+            v2_block["checkpoint_npz"] = checkpoint_path
+        if run_info["resumed_from"] is not None:
+            v2_block["resumed_from_cycle"] = int(run_info["resumed_from"])
+        if not run_info["coord_window_exact"]:
+            v2_block["coord_window_exact"] = False
+        run_summary["equilibration_v2"] = v2_block
     summary_path = f"{args.out_prefix}_run_summary.json"
     out_files["run_summary_json"] = summary_path
     mcio.save_run_summary(run_summary, summary_path)
+    # Written LAST and atomically: its presence (with cycles_done == n_cycles)
+    # marks a complete run, and it seeds --init-from.
+    mcp.write_npz_atomic(final_state_path, _final_state_items(
+        replicas, cycles_done=run_info["next_cycle"], n_cycles=args.n_cycles,
+        lane_walker=run_info["lane_walker"], walker_lane=run_info["walker_lane"],
+        M=M, N=N, L=L, Ts=Ts, fingerprint=fingerprint))
+    print(f"Saved {final_state_path}")
+    return 0
 
 
 def _args_degree_weights(args) -> Tuple[float, float]:
@@ -1984,16 +2630,21 @@ def _snapshot_metadata(args, Ts, model_name, param_names, model_params, Tref,
         _A0, _q_sat = remd.validated_saturating_params(model_params)
         meta["A0"] = float(_A0)
         meta["q_sat"] = float(_q_sat)
+    for key, value in _v2_options(args).items():  # equilibration v2, only when on
+        meta[key] = value
     return meta
 
 
-def _initial_states_metadata(replicas, rg_scale: float = 1.0) -> list:
+def _initial_states_metadata(replicas, rg_scale: float = 1.0,
+                             include_kind: bool = False) -> list:
     """Per-lane independent-initialization provenance (seed + initial observables).
 
     ``init_mean_chain_rg`` is a length: the lattice value is stored explicitly
     and the scaled output value is ``rg_scale * init_mean_chain_rg_lattice``.
+    ``include_kind`` adds the per-lane ``init_kind`` (non-default initialization
+    only, so default run summaries are unchanged).
     """
-    return [{
+    out = [{
         "temperature_index": int(k),
         "temperature": float(rep.T),
         "init_seed": int(rep.init_seed),
@@ -2003,6 +2654,134 @@ def _initial_states_metadata(replicas, rg_scale: float = 1.0) -> list:
         "init_mean_chain_rg": float(rg_scale) * float(rep.init_mean_chain_rg_lattice),
         "init_largest_cluster_size": int(rep.init_largest_cluster_size),
     } for k, rep in enumerate(replicas)]
+    if include_kind:
+        for entry, rep in zip(out, replicas):
+            entry["init_kind"] = str(rep.init_kind)
+    return out
+
+
+def _v2_options(args) -> dict:
+    """Equilibration-v2 options that differ from their defaults (empty = classic run).
+
+    A flag counts as "on" only when its VALUE is non-default, so passing a default
+    explicitly (e.g. ``--init-state dispersed``) leaves every output unchanged.
+    """
+    opts = {}
+    if getattr(args, "init_state", "dispersed") != "dispersed":
+        opts["init_state"] = str(args.init_state)
+    if getattr(args, "init_aggregated_above", None) is not None:
+        opts["init_aggregated_above"] = float(args.init_aggregated_above)
+    if int(getattr(args, "cluster_sweeps_per_swap", 0)) > 0:
+        opts["cluster_sweeps_per_swap"] = int(args.cluster_sweeps_per_swap)
+        opts["cluster_max_step"] = int(args.cluster_max_step)
+    if int(getattr(args, "observable_stride", 1)) != 1:
+        opts["observable_stride"] = int(args.observable_stride)
+    if int(getattr(args, "checkpoint_every", 0)) > 0:
+        opts["checkpoint_every"] = int(args.checkpoint_every)
+    if getattr(args, "init_from", None) is not None:
+        opts["init_from"] = str(args.init_from)
+    return opts
+
+
+def _cluster_moves_on(args) -> bool:
+    return int(getattr(args, "cluster_sweeps_per_swap", 0)) > 0
+
+
+# Process exit code of a run that stopped early with a checkpoint (resume it);
+# 0 = complete, anything else = error.
+EXIT_CHECKPOINTED = 3
+
+
+def _fingerprint_config(args, Ts, model_name, model_params, Tref, Tscale, kappa_bend,
+                        cooperativity, degree_weights, init_from_sha256=None) -> dict:
+    """Every argument that shapes the sampled trajectory or the recorded windows.
+
+    A checkpoint can only be resumed under the same values.  Excluded on purpose
+    (may change between jobs): --n-cycles, --n-workers, --kernel, the checkpoint /
+    stop flags and the post-processing flags (rg scale and bins, diagnostics,
+    plots, debug), none of which changes what is sampled or recorded.
+    """
+    return {
+        "format": int(mcp.CHECKPOINT_FORMAT_VERSION),
+        "M": int(args.n_chains), "N": int(args.N), "L": int(args.box_size),
+        "temperatures": [float(t) for t in Ts],
+        "model": str(model_name), "params": [float(v) for v in model_params],
+        "Tref": float(Tref), "Tscale": float(Tscale),
+        "lambda_intra": float(args.lambda_intra), "lambda_inter": float(args.lambda_inter),
+        "kappa_bend": float(kappa_bend), "cooperativity": str(cooperativity),
+        "degree_weights": [float(w) for w in degree_weights],
+        "local_sweeps_per_swap": int(args.local_sweeps_per_swap),
+        "translation_sweeps_per_swap": int(args.translation_sweeps_per_swap),
+        "reptation_sweeps_per_swap": int(args.reptation_sweeps_per_swap),
+        "rotation_sweeps_per_swap": int(args.rotation_sweeps_per_swap),
+        "cluster_sweeps_per_swap": int(args.cluster_sweeps_per_swap),
+        "cluster_max_step": int(args.cluster_max_step),
+        "seed": int(args.seed), "burnin_frac": float(args.burnin_frac),
+        "cluster_contact_threshold": int(args.cluster_contact_threshold),
+        "init_state": str(args.init_state),
+        "init_aggregated_above": (None if args.init_aggregated_above is None
+                                  else float(args.init_aggregated_above)),
+        "init_from": None if args.init_from is None else str(args.init_from),
+        "init_from_sha256": init_from_sha256,
+        "observable_stride": int(args.observable_stride),
+    }
+
+
+def _require_checkpoint(path: str) -> str:
+    if not os.path.isfile(path):
+        raise mcp.CheckpointError(f"--resume: no checkpoint {path} (run without --resume "
+                                  f"to start, with --checkpoint-every to write one)")
+    return path
+
+
+def _stored_config(ck: dict) -> dict:
+    try:
+        return json.loads(str(ck["config_json"][()]))
+    except (KeyError, ValueError) as exc:
+        raise mcp.CheckpointError(f"checkpoint has no readable run configuration ({exc})")
+
+
+def _check_resume_checkpoint(ck: dict, path: str, config: dict, fingerprint: str, args) -> dict:
+    """Refuse the loaded checkpoint ``ck`` unless it belongs to exactly this run."""
+    kind = str(ck.get("kind", np.array(""))[()])
+    if kind != mcp.CHECKPOINT_KIND or int(ck["format_version"]) != mcp.CHECKPOINT_FORMAT_VERSION:
+        raise mcp.CheckpointError(f"{path}: not a format-{mcp.CHECKPOINT_FORMAT_VERSION} "
+                                  f"multichain checkpoint")
+    if str(ck["fingerprint"][()]) != fingerprint:
+        stored = _stored_config(ck)
+        diffs = "\n  ".join(mcp.config_differences(stored, config))
+        raise mcp.CheckpointError(
+            f"--resume: {path} was written by a run with different arguments:\n  {diffs}\n"
+            f"(only --n-cycles, --n-workers, --kernel, checkpoint/stop and "
+            f"post-processing flags may change)")
+    stored_code, here = str(ck["code_hash"][()]), mcp.code_hash()
+    if stored_code != here and not args.allow_code_change:
+        raise mcp.CheckpointError(
+            f"--resume: the sampler source changed since {path} was written (code hash "
+            f"{stored_code[:12]} != {here[:12]}); continuing would splice two samplers. "
+            f"Pass --allow-code-change if the change cannot affect sampling.")
+    if int(ck["next_cycle"]) > int(args.n_cycles):
+        raise mcp.CheckpointError(
+            f"--resume: {path} is at cycle {int(ck['next_cycle'])}, beyond --n-cycles "
+            f"{args.n_cycles}")
+    return ck
+
+
+def _equilibration_v2_summary(args, replicas) -> dict:
+    """The run summary's ``equilibration_v2`` block, or None for a classic run."""
+    opts = _v2_options(args)
+    if not opts:
+        return None
+    block = dict(opts)
+    block["lane_init_kinds"] = [str(r.init_kind) for r in replicas]
+    if _cluster_moves_on(args):
+        block["cluster_translation_acceptance_rates"] = [
+            r.cluster_acceptance_rate() for r in replicas]
+        block["cluster_move_counter_columns"] = {
+            "proposed": "attempts", "geometrically_valid": "no overlap with a non-member",
+            "state_changing": "= geometrically_valid",
+            "metropolis_accepted": "no new contact with a non-member (acceptance 1)"}
+    return block
 
 
 def _run_summary(args, Ts, temp_source, model_name, param_names, model_params,
@@ -2088,9 +2867,13 @@ def _run_summary(args, Ts, temp_source, model_name, param_names, model_params,
         "rg_scale": float(args.rg_scale),
         # Independent-initialization provenance (Change 2).
         "initialization_seed_stride": int(INITIALIZATION_SEED_STRIDE),
-        "independent_initialization": True,
+        # Deterministic compact aggregates are identical in every lane they seed, and
+        # --init-from lanes come from one earlier run (several may share a state).
+        "independent_initialization": not any(
+            r.init_kind in ("aggregated-compact", "init_from") for r in replicas),
         "initialization_seeds": [int(rep.init_seed) for rep in replicas],
-        "initial_states": _initial_states_metadata(replicas, float(args.rg_scale)),
+        "initial_states": _initial_states_metadata(
+            replicas, float(args.rg_scale), include_kind=bool(_v2_options(args))),
         # Representation provenance (Change 1 / Change 9).
         "coordinate_canonicalization_enabled": True,
         "snapshot_coordinate_dtype": "int32",
@@ -2858,4 +3641,4 @@ def run_quick_test() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

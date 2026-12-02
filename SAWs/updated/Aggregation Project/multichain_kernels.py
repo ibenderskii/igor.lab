@@ -32,9 +32,10 @@ How bit-identity is kept (see isaw_kernels for the RNG and potential rules):
   with canonicalize_chain_coordinates.
 * Floating-point expressions repeat the sampler's operand order.
 
-The Python occupancy dict ``site_owner`` is rebuilt from the coordinates after
-the sweep.  The sampler never depends on its iteration order: the
-multiprocessing path already rebuilds it every cycle.
+The Python occupancy dict ``site_owner`` is invalidated before the sweep and
+rebuilt lazily from the coordinates (global-ID order) only if something reads it
+(see multichain_state).  The sampler never depends on its iteration order: the
+multiprocessing path has always rebuilt it every cycle.
 """
 from __future__ import annotations
 
@@ -507,14 +508,178 @@ def _sweep(coords, grid, L, mt, st, n_local, n_trans, n_rep, n_rot,
             counters[mtype, 3] += 1
 
 
+@njit(cache=True, inline="always")
+def _find(parent, x):
+    while parent[x] != x:
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    return x
+
+
+@njit(cache=True)
+def _cluster_labels(coords, grid, L, parent, label, root_label):
+    """Threshold-1 chain clusters with canonical labels; returns n_clusters.
+
+    Same partition and labels as multichain_moves.chain_cluster_labels: union-
+    find over interchain grid neighbours, clusters numbered in order of their
+    smallest chain index.
+    """
+    M = coords.shape[0]
+    N = coords.shape[1]
+    for c in range(M):
+        parent[c] = c
+    for c in range(M):
+        for i in range(N):
+            for v in range(6):
+                o = grid[_site(coords[c, i, 0] + NNV[v, 0], coords[c, i, 1] + NNV[v, 1],
+                               coords[c, i, 2] + NNV[v, 2], L)] - 1
+                if o >= 0 and o // N != c:
+                    ra = _find(parent, c)
+                    rb = _find(parent, o // N)
+                    if ra != rb:
+                        parent[ra] = rb
+    for c in range(M):
+        root_label[c] = -1
+    n_c = 0
+    for c in range(M):
+        r = _find(parent, c)
+        if root_label[r] < 0:
+            root_label[r] = n_c
+            n_c += 1
+        label[c] = root_label[r]
+    return n_c
+
+
+def chain_cluster_labels(state) -> np.ndarray:
+    """Compiled threshold-1 cluster labels (M,) of a state (tests / oracles)."""
+    coords, L, grid = _state_grid(state)
+    M = int(coords.shape[0])
+    label = np.zeros(M, dtype=np.int64)
+    _cluster_labels(coords, grid, L, np.zeros(M, dtype=np.int64), label,
+                    np.zeros(M, dtype=np.int64))
+    return label
+
+
+@njit(cache=True)
+def _cluster_block(coords, grid, L, mt, st, K, D, counters, row,
+                   parent, label, root_label, mstart, mlist, pos):
+    """multichain_moves.cluster_translation_block on the compiled state.
+
+    Same threshold-1 partition and canonical labels (:func:`_cluster_labels`),
+    the same skip when there is a single cluster, the same draws
+    (randrange(n_c), randrange(n_d)), the same two full passes and the same
+    three-phase update (clear all old sites, write all new ones, re-base every
+    member chain).
+    """
+    M = coords.shape[0]
+    N = coords.shape[1]
+    n_c = _cluster_labels(coords, grid, L, parent, label, root_label)
+    if n_c <= 1:
+        return
+    for k in range(n_c + 1):
+        mstart[k] = 0
+    for c in range(M):
+        mstart[label[c] + 1] += 1
+    for k in range(n_c):
+        mstart[k + 1] += mstart[k]
+    for k in range(n_c):
+        pos[k] = mstart[k]
+    for c in range(M):
+        mlist[pos[label[c]]] = c
+        pos[label[c]] += 1
+    W = 2 * D + 1
+    n_d = 6 if D == 1 else W * W * W - 1
+    half = n_d // 2
+    for att in range(K * n_c):
+        counters[row, 0] += 1
+        r = _randbelow(mt, st, n_c)
+        k = _randbelow(mt, st, n_d)
+        if D == 1:
+            dx = NNV[k, 0]
+            dy = NNV[k, 1]
+            dz = NNV[k, 2]
+        else:
+            kk = k + 1 if k >= half else k
+            dx = kk // (W * W) - D
+            dy = (kk // W) % W - D
+            dz = kk % W - D
+        ok = True
+        for m in range(mstart[r], mstart[r + 1]):
+            c = mlist[m]
+            for i in range(N):
+                o = grid[_site(coords[c, i, 0] + dx, coords[c, i, 1] + dy,
+                               coords[c, i, 2] + dz, L)] - 1
+                if o >= 0 and label[o // N] != r:
+                    ok = False
+                    break
+            if not ok:
+                break
+        if not ok:
+            continue
+        counters[row, 1] += 1
+        counters[row, 2] += 1
+        acc = True
+        for m in range(mstart[r], mstart[r + 1]):
+            c = mlist[m]
+            for i in range(N):
+                nx = coords[c, i, 0] + dx
+                ny = coords[c, i, 1] + dy
+                nz = coords[c, i, 2] + dz
+                for v in range(6):
+                    o = grid[_site(nx + NNV[v, 0], ny + NNV[v, 1], nz + NNV[v, 2], L)] - 1
+                    if o >= 0 and label[o // N] != r:
+                        acc = False
+                        break
+                if not acc:
+                    break
+            if not acc:
+                break
+        if not acc:
+            continue
+        for m in range(mstart[r], mstart[r + 1]):
+            c = mlist[m]
+            for i in range(N):
+                grid[_site(coords[c, i, 0], coords[c, i, 1], coords[c, i, 2], L)] = 0
+        for m in range(mstart[r], mstart[r + 1]):
+            c = mlist[m]
+            for i in range(N):
+                coords[c, i, 0] += dx
+                coords[c, i, 1] += dy
+                coords[c, i, 2] += dz
+                grid[_site(coords[c, i, 0], coords[c, i, 1], coords[c, i, 2], L)] = c * N + i + 1
+        for m in range(mstart[r], mstart[r + 1]):
+            c = mlist[m]
+            sx0 = coords[c, 0, 0] // L
+            sy0 = coords[c, 0, 1] // L
+            sz0 = coords[c, 0, 2] // L
+            if sx0 != 0 or sy0 != 0 or sz0 != 0:
+                for i in range(N):
+                    coords[c, i, 0] -= sx0 * L
+                    coords[c, i, 1] -= sy0 * L
+                    coords[c, i, 2] -= sz0 * L
+        counters[row, 3] += 1
+
+
+def _check_counters(counters, n_cluster_sweeps: int) -> None:
+    rows = counters.shape[0] if counters.ndim == 2 else -1
+    if (counters.dtype != np.int64 or not counters.flags.c_contiguous or counters.ndim != 2
+            or counters.shape[1] != 4 or rows not in (6, 7)
+            or (n_cluster_sweeps > 0 and rows != 7)):
+        raise ValueError("move counters must be a C-contiguous (6, 4) int64 array, or "
+                         "(7, 4) when cluster moves are enabled")
+
+
 def mc_sweep_numba(state, counters, rng: random.Random, *, n_local: int, n_translation: int,
                    n_reptation: int, n_rotation: int, path: int, kind: int, b: float,
                    kappa: float, A0: float, q_sat: float, n_f: float, li: float, lin: float,
-                   cs: float, kb: float, gtab=None, equal_w: bool = True) -> None:
+                   cs: float, kb: float, gtab=None, equal_w: bool = True,
+                   n_cluster_sweeps: int = 0, cluster_max_step: int = 1) -> None:
     """Run one lane's sweep in place on ``state`` / ``counters`` with ``rng``.
 
     The Hamiltonian coefficients are resolved by remd_multichain.mc_sweep (the
     Python reference) and passed through, so both kernels see the same numbers.
+    ``n_cluster_sweeps`` K > 0 appends the cluster-translation block (after the
+    rotation block, on the same RNG stream); K = 0 never calls it.
     """
     if not NUMBA_AVAILABLE:
         raise RuntimeError("numba is not available; use the python kernel")
@@ -524,8 +689,12 @@ def mc_sweep_numba(state, counters, rng: random.Random, *, n_local: int, n_trans
         state.coords_unwrapped = coords
     M, N = int(coords.shape[0]), int(coords.shape[1])
     L = int(state.box_size)
-    if counters.dtype != np.int64 or not counters.flags.c_contiguous or counters.shape != (6, 4):
-        raise ValueError("move counters must be a C-contiguous (6, 4) int64 array")
+    K = int(n_cluster_sweeps)
+    _check_counters(counters, K)
+    if K > 0:
+        D = int(cluster_max_step)
+        if D < 1 or D > (L - 1) // 2:
+            raise ValueError("cluster max step must be in [1, (L-1)//2]")
     ibc = state.intra_contacts_by_chain
     if ibc.dtype != np.int64 or not ibc.flags.c_contiguous:
         ibc = np.ascontiguousarray(ibc, dtype=np.int64)
@@ -539,6 +708,9 @@ def mc_sweep_numba(state, counters, rng: random.Random, *, n_local: int, n_trans
         if gtab is None:
             raise ValueError("local cooperativity requires the g table")
     gt = np.ascontiguousarray(np.asarray(gtab if gtab is not None else [0.0], dtype=np.float64))
+    # The coordinates change below: drop the Python occupancy map now (rebuilt
+    # lazily, from the coordinates, only if something reads it).
+    state.site_owner = None
     nb = M * N
     V = L * L * L
     grid = np.zeros(V, dtype=np.int64)
@@ -558,12 +730,15 @@ def mc_sweep_numba(state, counters, rng: random.Random, *, n_local: int, n_trans
            np.zeros(nb, dtype=np.int64), np.zeros(nb, dtype=np.int64),
            np.zeros((nb, 3), dtype=np.int64), np.zeros((max(N, 3), 3), dtype=np.int64),
            np.zeros((max(N, 3), 3), dtype=np.int64), np.zeros(nb, dtype=np.int64))
+    if K > 0:
+        _cluster_block(coords, grid, L, mt, st, K, D, counters, 6,
+                       np.zeros(M, dtype=np.int64), np.zeros(M, dtype=np.int64),
+                       np.zeros(M, dtype=np.int64), np.zeros(M + 1, dtype=np.int64),
+                       np.zeros(M, dtype=np.int64), np.zeros(M, dtype=np.int64))
     rng.setstate(_ik.state_from_mt(mt, st, rs))
     state.counts.intra = int(counts[0])
     state.counts.inter = int(counts[1])
     state.n_bend = int(nbend[0])
-    wrapped = np.mod(coords, L).reshape(-1, 3).tolist()
-    state.site_owner = {tuple(s): g for g, s in enumerate(wrapped)}
 
 
 def check_move_tables(mvs, remd) -> None:
@@ -587,8 +762,14 @@ def selfcheck(rm, model_name: str, params, Tref: float, Tscale: float, M: int, N
               L: int, temps, lambda_intra: float, lambda_inter: float, kappa_bend: float,
               cooperativity, degree_weights, n_local_sweeps: int = 1,
               n_translation_sweeps: int = 1, n_reptation_sweeps: int = 1,
-              n_rotation_sweeps: int = 1, sweeps: int = 2, seed: int = 20261102) -> Dict[str, Any]:
+              n_rotation_sweeps: int = 1, sweeps: int = 2, seed: int = 20261102, *,
+              n_cluster_sweeps: int = 0, cluster_max_step: int = 1) -> Dict[str, Any]:
     """Python vs Numba lane sweeps in lockstep on THIS machine.
+
+    With ``n_cluster_sweeps`` > 0 the lanes carry the 7-row counter block, every
+    sweep ends with the cluster-translation block, and one more lockstep runs
+    at the highest temperature from a partly aggregated start (one cluster of
+    about M/2 chains plus free chains) so multi-chain clusters are exercised.
 
     For the lowest, middle and highest temperature: build an independent lane
     state, advance it with ``sweeps`` Python sweeps, then run ``sweeps`` more
@@ -617,11 +798,29 @@ def selfcheck(rm, model_name: str, params, Tref: float, Tscale: float, M: int, N
               n_local=int(n_local_sweeps) * M * N, n_translation=int(n_translation_sweeps) * M,
               n_reptation=int(n_reptation_sweeps) * M, n_rotation=int(n_rotation_sweeps) * M,
               kappa_bend=kappa_bend, cooperativity=cooperativity, degree_weights=degree_weights)
-    for T in picks:
-        rep = rm._build_independent_replicas(np.array([T]), M, N, L, seed, 1,
-                                             track_degrees=track)[0]
-        st = rep.state
-        ctr = rep.move_counters
+    cluster = int(n_cluster_sweeps) > 0
+    if cluster:
+        kw.update(n_cluster_sweeps=int(n_cluster_sweeps), cluster_max_step=int(cluster_max_step))
+        info["cluster_sweeps"] = int(n_cluster_sweeps)
+        info["cluster_max_step"] = int(cluster_max_step)
+    starts = [(T, None) for T in picks]
+    if cluster and M >= 3:
+        starts.append((picks[-1], "partly_aggregated"))
+    for T, start in starts:
+        if start is None:
+            rep = rm._build_independent_replicas(np.array([T]), M, N, L, seed, 1,
+                                                 track_degrees=track,
+                                                 cluster_counters=cluster)[0]
+            st = rep.state
+            ctr = rep.move_counters
+        else:
+            try:
+                st = rm.mcs.initialize_clustered_state(M, N, L, seed, [max(2, M // 2)],
+                                                       track_degrees=track)
+            except rm.mcs.PlacementError:  # too dense to build; the dispersed checks stand
+                info["partly_aggregated_skipped"] = True
+                continue
+            ctr = rm.mvs.new_move_counters(cluster=True)
         for k in range(int(sweeps)):
             rm.mc_sweep(st, ctr, T, rng=random.Random(seed + k), kernel="python", **kw)
         sa, sb = st.copy(), st.copy()
@@ -632,11 +831,20 @@ def selfcheck(rm, model_name: str, params, Tref: float, Tscale: float, M: int, N
             rm.mc_sweep(sa, ca, T, rng=ra, kernel="python", **kw)
             try:
                 rm.mc_sweep(sb, cb, T, rng=rb, kernel="numba", **kw)
+                # Inside the try: rebuilding the numba side's occupancy raises on a
+                # double occupancy, which is a disagreement, not a crash.
+                same = (same and (snapshot(sa, ca) == snapshot(sb, cb))
+                        and ra.getstate() == rb.getstate())
             except Exception as exc:  # compilation (e.g. TypingError) or runtime failure
                 info["temperatures"].append({"T": T, "identical": False})
                 _ik.record_selfcheck_exception(info, exc, f"numba lane sweep raised at T={T}")
                 return info
-            same = same and (snapshot(sa, ca) == snapshot(sb, cb)) and ra.getstate() == rb.getstate()
+        if start is not None:
+            info["partly_aggregated_identical"] = bool(same)
+            if not same:
+                info["reason"] = f"python and numba lane sweeps differ at T={T} ({start})"
+                return info
+            continue
         if not same:
             info["temperatures"].append({"T": T, "identical": False})
             info["reason"] = f"python and numba lane sweeps differ at T={T}"
