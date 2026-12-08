@@ -1,3 +1,25 @@
+# Bongalonta REMD target distributions (PNIPAM 30-, 44-, 60-mers)
+
+Provided by Ian Bongalonta: demuxed all-atom REMD of single PNIPAM chains (OPLS-AA/SPC/E),
+64 replicas spanning 280–360 K. These are the single-chain fitting targets ("Ian's data") for
+everything under `lattice_model/`. This folder is the only copy in the repository.
+
+| File | N | Temperatures | Bins (contacts, Rg) | Extra keys |
+|---|---|---|---|---|
+| `remd_distributions_30mer.npz` | 30 | 64, 280–360 K | 149, 149 | — |
+| `remd_distributions_44mer.npz` | 44 | 64, 280–360 K | 149, 149 | — |
+| `remd_distributions_60mer.npz` | 60 | 64, 280–360 K | 150, 150 | `burnin_frames` |
+
+Read by default from: `lattice_model/athermal_baseline/scripts/target_support.py`
+(`_default_target_path`, also used by the Wang-Landau sampler), the `target_remd` entry of
+`lattice_model/single_chain/scripts/config{30,44,60}.json`, `lattice_model/validation/run_cases.py`
+(44-mer cases) and the pairstat job templates.
+
+The description below was written for the 30-mer file; the 44- and 60-mer files use the same
+keys and definitions (with N(N−1)/2 pairs).
+
+---
+
 # remd_distributions_30mer.npz
 
 Temperature-dependent distributions of Rg and hydrophobic contacts for a PNIPAM 30-mer from demuxed REMD simulations (64 replicas, 280–360 K, OPLS-AA/SPC/E).
