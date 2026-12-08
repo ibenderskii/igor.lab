@@ -1,0 +1,5 @@
+# Slurm batch scripts and shell scripts must keep LF line endings on every checkout
+# (sbatch and bash reject CRLF).  Everything else follows core.autocrlf; CRLF .py files on
+# the Windows working tree are the Midway3 deploy convention.
+*.sbatch text eol=lf
+*.sh text eol=lf

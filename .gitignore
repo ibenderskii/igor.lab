@@ -1,2 +1,6 @@
 __pycache__/
 *.py[cod]
+.pytest_cache/
+# run outputs / generated targets (see lattice_model/single_chain/data/README.md)
+lattice_model/single_chain/data/model_suite_runs/
+lattice_model/single_chain/data/targets_yagasaki/
