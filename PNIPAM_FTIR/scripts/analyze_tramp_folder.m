@@ -2,12 +2,15 @@ function res = analyze_tramp_folder(path, temps, NAME)
 %% given wn, abs output the normalized wn, abs
 % Usage:
 %   res = analyze_tramp_folder("C:\...\folder", 20:60);
+addpath(fileparts(mfilename('fullpath')));
 
 if nargin < 2
     temps = 20:1:60;    
 end
 %% D2O baseline subtraction
 pathb = string(fullfile(fileparts(mfilename('fullpath')), '..', 'data', 'd2o base'));
+oldpwd = pwd;
+cleanupObj = onCleanup(@() cd(oldpwd));
 cd(pathb)
 filesb = dir(fullfile(pathb, '*.dpt'));
 if isempty(filesb)
@@ -29,8 +32,6 @@ end
 %% rest of code
 
 % --------- Normalize every file and store each 2d array in a cell array------------------------------
-oldpwd = pwd;
-cleanupObj = onCleanup(@() cd(oldpwd));
 cd(path);
 
 files = dir(fullfile(path, '*.dpt'));

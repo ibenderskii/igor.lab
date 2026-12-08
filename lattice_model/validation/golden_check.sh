@@ -30,7 +30,7 @@ while getopts "b:c:o:p:" opt; do
         c) CASES="$OPTARG" ;;
         o) WORK="$OPTARG" ;;
         p) PY="$OPTARG" ;;
-        *) sed -n '2,16p' "$0"; exit 2 ;;
+        *) sed -n '2,18p' "$0"; exit 2 ;;
     esac
 done
 

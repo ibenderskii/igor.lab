@@ -12,13 +12,20 @@
 # TEMPLATE -- Phase 5: one (N, model) per array task.
 # Submit from lattice_model/single_chain/scripts (the job runs there):
 #   sbatch --array=0-20 --export=ALL,KERNEL=ian_switching_ac0.5300_l0.0800_s6 jobs/p5_refit_pairstat.sbatch
-# Legacy warm starts are taken from LEGACY_FITS/N${N}/<model>/fit_summary.json when present.
+# Legacy warm starts are taken from LEGACY_FITS/N${N}/<model>/fit_summary.json when present;
+# the LEGACY_FITS directory itself must exist (relative to the submit dir), or the job stops.
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
 source /scratch/midway3/ibenderskii/midway3_common.sh
 export PYTHONUNBUFFERED=1
 : "${KERNEL:?set KERNEL to the tables name, e.g. ian_switching_ac0.5300_l0.0800_s6}"
 LEGACY_FITS=${LEGACY_FITS:-"mw3_umbrella_runs/legacy_fits"}
+if [[ ! -d "$LEGACY_FITS" ]]; then
+    echo "ERROR: LEGACY_FITS directory not found: $LEGACY_FITS (cwd $PWD)." >&2
+    echo "       Set LEGACY_FITS=<dir with N<N>/<model>/fit_summary.json>; without it the" >&2
+    echo "       --init-from-fit-summary warm starts would be dropped silently." >&2
+    exit 1
+fi
 NS=(30 44 60)
 MODELS=(hs hs_quadratic poly2 poly3 heat_capacity saturating_cooperative_contact local_coordination_saturation)
 i=${SLURM_ARRAY_TASK_ID:?array job}

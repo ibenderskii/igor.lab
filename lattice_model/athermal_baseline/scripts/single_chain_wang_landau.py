@@ -3213,6 +3213,19 @@ def resolve_contact_tiers(args: argparse.Namespace) -> Dict[str, Any]:
     default_target = _default_target_path(args.N)
     target_path = Path(args.target_npz) if args.target_npz else default_target
     explicit_target = args.target_npz is not None
+    # Without a target, m_flat (and m_cover under a non-zero
+    # --cover_tail_threshold) would fall back to the geometric maximum.  If the
+    # missing file is the repository default, refuse instead of silently
+    # changing the tiers.
+    target_needed = args.m_flat is None or (
+        args.m_cover is None and args.cover_tail_threshold != 0.0
+    )
+    if (not explicit_target and not target_path.exists()
+            and args.N in CONTACT_OFFSETS and target_needed):
+        raise FileNotFoundError(
+            f"default target REMD NPZ for N={args.N} does not exist: {target_path}; "
+            "pass --target_npz, or give --m_flat and --m_cover explicitly"
+        )
     target = None
     target_report = None
     if target_path.exists() and args.N in CONTACT_OFFSETS:
@@ -3684,7 +3697,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         flat_tail_threshold=float(args.flat_tail_threshold),
         flat_tail_scope=str(args.flat_tail_scope),
         cover_tail_threshold=float(args.cover_tail_threshold),
-        target_support_npz=str(tier_info["target_path"]),
+        target_support_npz=(
+            str(tier_info["target_path"]) if tier_info["target"] is not None else ""
+        ),
         declared_truncation=bool(tier_info["declared_truncation"]),
         declared_truncation_target_mass=float(
             tier_info["declared_truncation_target_mass"]

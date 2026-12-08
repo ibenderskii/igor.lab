@@ -3,6 +3,7 @@ clear
 close all
 
 
+addpath(fileparts(mfilename('fullpath')));
 %% Normalize every file and store each 2d array in a cell array
 path = string(fullfile(fileparts(mfilename('fullpath')), '..', 'data', 'PNIPAM_300kda_20_1_60_T_Ramps', '1'));
 cd(path);

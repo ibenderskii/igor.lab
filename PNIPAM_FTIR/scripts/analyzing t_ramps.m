@@ -2,6 +2,7 @@ name
 
 clc;  % optional
 disp('Starting…');
+addpath(fileparts(mfilename('fullpath')));
 base = string(fullfile(fileparts(mfilename('fullpath')), '..', 'data', 'PNIPAM_300kda_20_1_60_T_Ramps'));
 folders = dir(base);
 folders = folders([folders.isdir]);

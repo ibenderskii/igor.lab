@@ -224,7 +224,7 @@ Branch `agg/equilibration-v2` (from `main` 982ec8c), all under `SAWs/updated/Agg
 | `profile_multichain.py` | new | s/cycle and main-process profile for any code version |
 | `exact_enum_multichain.py` | new | exact enumeration of tiny systems (test helper) |
 | `test_cluster_moves.py`, `test_init_states.py`, `test_checkpoint_resume.py`, `test_observable_stride.py`, `test_optimize_ladder.py`, `test_exact_enum_multichain.py`, `test_equil_v2_defaults.py` | new | tests; each runs as `python test_x.py` (no pytest needed) and under pytest |
-| `jobs_equil_v2_template.sbatch` | new | validation job template (LF, enforced by `.gitattributes`) |
+| `jobs/jobs_equil_v2_template.sbatch` | new | validation job template (LF, enforced by `.gitattributes`) |
 | `.gitattributes`, `EQUILIBRATION_V2.md` | new | `*.sbatch` stays LF; this document |
 | `LOCAL_COORDINATION_SATURATION.md` | changed | note on per-record coordination arrays under `--observable-stride` |
 
@@ -239,7 +239,7 @@ Unchanged, and still identical to the deployed blobs: `multichain_observables.py
 
 ## Deploy to Midway3
 
-The Windows checkout has CRLF `.py` files (git `autocrlf`), which is the deploy convention. `jobs_equil_v2_template.sbatch` is LF. Check with `file *.py *.sbatch`, which should say "with CRLF line terminators" only for the `.py` files.
+The Windows checkout has CRLF `.py` files (git `autocrlf`), which is the deploy convention. `jobs/jobs_equil_v2_template.sbatch` is LF. Check with `file *.py jobs/*.sbatch`, which should say "with CRLF line terminators" only for the `.py` files.
 
 Copy to `/scratch/midway3/ibenderskii/aggregation/AggregationProject/`:
 
@@ -252,7 +252,7 @@ test_checkpoint_resume.py test_optimize_ladder.py test_exact_enum_multichain.py
 EQUILIBRATION_V2.md LOCAL_COORDINATION_SATURATION.md
 ```
 
-Copy `jobs_equil_v2_template.sbatch` (LF) to your jobs folder.
+Copy `jobs/jobs_equil_v2_template.sbatch` (LF) to your jobs folder.
 
 Blob hashes (CR-stripped, `git hash-object`, at the branch head) to check the copies:
 
@@ -305,7 +305,7 @@ python remd_multichain.py --quick-test
 
 ## Validation plan and SU estimate
 
-**Goal.** Show that M = 64 and M = 128, for both hs and lcs (N = 96, φ = 0.06), equilibrate: at least 20 total low → high → low round trips per run, and dispersed-start and aggregated-start runs agreeing lane by lane. Everything below uses `jobs_equil_v2_template.sbatch`:
+**Goal.** Show that M = 64 and M = 128, for both hs and lcs (N = 96, φ = 0.06), equilibrate: at least 20 total low → high → low round trips per run, and dispersed-start and aggregated-start runs agreeing lane by lane. Everything below uses `jobs/jobs_equil_v2_template.sbatch`:
 
 - 36 h jobs chained with `--dependency=afterany` + `singleton`;
 - `--checkpoint-every`, `--max-wall-hours 35` and `--resume` handled by the script;

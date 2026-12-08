@@ -96,7 +96,7 @@ the failure is in the cleanup only (pre-existing).
 ## Midway notes
 
 - Midway3 stack: Python 3.8.8, numpy 1.22.4, scipy 1.10.1, numba 0.56.4, h5py 2.10.0, no pytest
-  (tests also run as plain scripts). `.py` files are deployed with CRLF, `.sbatch`/`.sh` with LF
+  (the guard tests in `tests/` also run as plain scripts: `python lattice_model/tests/test_<name>.py`). `.py` files are deployed with CRLF, `.sbatch`/`.sh` with LF
   (enforced by `.gitattributes`).
 - Pairstat job templates run from the folder they are submitted from: `cd` into the project's
   `scripts/` folder and `sbatch jobs/<name>.sbatch`. `p2b` reads `p2`'s output from

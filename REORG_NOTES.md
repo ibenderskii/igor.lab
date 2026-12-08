@@ -12,7 +12,7 @@ Branch `reorg/top-level-layout`, based on `main@48abbbf` (tag `pre-reorg-2026-12
 | `reorg: restore summer-2025 diffusion work` | `diffusion_summer2025/` from `1de6321` (= `f35fd2a^`), `65814aa^`, `55d4a80` |
 | `midway_data: add 2026-12-03 crossN results` | the two untracked tarballs (`add_untracked` in the map) |
 | `reorg: fix paths` | path resolution, test path setup, docs |
-| `fix: repoint references to the deleted fit_lattice_contact_model_2.py` | → `fit_lattice_contact_model_parallel.py` (CLI superset: all 42 old flags, same defaults) |
+| `fix: repoint references to the deleted fit_lattice_contact_model_2.py` | → `fit_lattice_contact_model_parallel.py` (CLI superset: all 42 old flags, same defaults; bootstrap starts differ, see below) |
 | `fix: project_definitions.json model_api_version 3 -> 4` | see below |
 | `reorg: READMEs, map, guards` | READMEs, `REORG_MAP.csv`, `.gitattributes`, `.gitignore`, `lattice_model/tests/` |
 
@@ -33,6 +33,13 @@ import binds the live API-4 copy next to the script, and the check fails
 3 → 4 (both copies) is therefore required by the move, not only a pre-existing fix. (In plan mode I
 said the sampler fails on `main` today; that was wrong — on `main` it passes for the reason above.)
 The old copy is only used for that version check, so sampler outputs do not depend on it (V6a).
+
+## Fitter repoint: bootstrap warm start
+
+`fit_lattice_contact_model_parallel.py` starts each bootstrap replicate from the full-data best fit
+plus the restart points; the deleted `fit_lattice_contact_model_2.py` used the restart points only.
+Bootstrap bands from the repointed configs can therefore differ from runs made with the old fitter
+(e.g. the July 2026 model-suite runs). Pass `--no-bootstrap-warm-start` to reproduce the old starts.
 
 ## Verification
 
