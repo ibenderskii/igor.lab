@@ -6,6 +6,8 @@
 > `ISAW Project` → `lattice_model/single_chain/scripts` (library) or
 > `lattice_model/outdated/isaw_structural_pilot_2026-07` (pilot); `SAWs/updated/tests` →
 > `lattice_model/outdated/legacy_SAWs_updated_root/tests`. See `REORG_MAP.csv` at the repo root.
+> `fit_lattice_contact_model_2.py` was renamed `fit_lattice_contact_model_parallel.py` in 3bc613b
+> (2026-10-14); its CLI is a superset of the old one.
 
 Adds two new contact potentials — `hs_m2_const` and `hs_m2_hs` — to the fitting
 and REMD pipeline, alongside a small generic potential interface that keeps

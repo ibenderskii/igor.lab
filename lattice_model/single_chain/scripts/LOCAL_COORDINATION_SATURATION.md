@@ -53,7 +53,7 @@ cannot be reconstructed honestly.
 ## 2. Fit in `lattice_model/single_chain/scripts`
 
 ```bash
-python fit_lattice_contact_model_2.py \
+python fit_lattice_contact_model_parallel.py \
   --remd ../../../guest_data/Bongalonta_REMD/remd_distributions_30mer.npz \
   --baseline path/to/wang_landau_baseline.npz \
   --contact_offset 29 \
@@ -69,7 +69,7 @@ missing.
 
 `FIT_TO_DAT.py` advertises the shared model contract but deliberately refuses
 this model because its scalar-contact/Rg workflow cannot represent a
-configuration-dependent Hamiltonian. Use `fit_lattice_contact_model_2.py`.
+configuration-dependent Hamiltonian. Use `fit_lattice_contact_model_parallel.py`.
 
 ## 3. Simulate the fitted single chain
 

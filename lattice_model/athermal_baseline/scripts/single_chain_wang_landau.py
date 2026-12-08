@@ -2960,7 +2960,17 @@ def run_self_test() -> int:
         matplotlib_dir.mkdir()
         os.environ.setdefault("MPLCONFIGDIR", str(matplotlib_dir))
         try:
-            from fit_lattice_contact_model_2 import build_baseline_mass_on_integer
+            # The fitter (successor of fit_lattice_contact_model_2.py, renamed in 3bc613b)
+            # lives in lattice_model/single_chain/scripts; load it by file path.
+            import importlib.util as _ilu
+            _fit_path = (Path(__file__).resolve().parents[2] / "single_chain" / "scripts"
+                         / "fit_lattice_contact_model_parallel.py")
+            if not _fit_path.is_file():
+                raise ImportError(f"fitter not found: {_fit_path}")
+            _spec = _ilu.spec_from_file_location("_wl_selftest_fitter", _fit_path)
+            _fit = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_fit)
+            build_baseline_mass_on_integer = _fit.build_baseline_mass_on_integer
         except ImportError:
             skips.append("fitter baseline round trip (fitter import unavailable)")
         else:

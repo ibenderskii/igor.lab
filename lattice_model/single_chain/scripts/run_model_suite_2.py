@@ -3,7 +3,7 @@
 run_model_suite.py — subprocess orchestrator for the lattice contact-model suite.
 
 For every baseline x every selected contact-bias model this script:
-  1. fits the model to the target REMD distributions (fit_lattice_contact_model_2.py),
+  1. fits the model to the target REMD distributions (fit_lattice_contact_model_parallel.py),
   2. loads the resulting fit_summary.json,
   3. runs one or more lattice REMD replicates (remd_uniform_chain_2_new.py, or
      the verified compatibility shim remd_uniform_chain_2.py),
@@ -60,7 +60,8 @@ FIT_COMPLETION_FILES = (
     "train_validation_loss.csv",
 )
 # Completion outputs required by each newer fitter analysis when enabled.
-# Filenames verified directly against fit_lattice_contact_model_2.py drivers.
+# Filenames verified directly against fit_lattice_contact_model_2.py drivers
+# (renamed fit_lattice_contact_model_parallel.py in 3bc613b, CLI unchanged).
 # Plot files are deliberately excluded (they only exist when plotting is on and
 # are never treated as completion markers).
 FIT_BOOTSTRAP_FILES = (
@@ -5482,7 +5483,7 @@ def _fit_robustness_unit_tests() -> None:
     assert ufn_check_chain_lengths(None) == [20, 30, 44, 60]
 
     _fit_mod = import_module_from_path(
-        "_contract_fit_mod", str(_here / "fit_lattice_contact_model_2.py"))
+        "_contract_fit_mod", str(_here / "fit_lattice_contact_model_parallel.py"))
     _remd_mod = import_module_from_path("_contract_remd_mod", str(_script))
     _quiet = Logger(None)
     # The real pair agrees at 20/30/44/60 and at a nonstandard configured N.
@@ -5760,7 +5761,7 @@ def run_quick_test() -> None:
 
         config = {
             "target_remd": str(target),
-            "fit_script": str(here / "fit_lattice_contact_model_2.py"),
+            "fit_script": str(here / "fit_lattice_contact_model_parallel.py"),
             "remd_script": quick_test_remd_script(here),
             "output_root": str(tmp / "out"),
             "models": list(SUPPORTED_MODELS),
@@ -5991,7 +5992,7 @@ def _robustness_end_to_end_quick_test(here: Path) -> None:
 
         config = {
             "target_remd": str(target),
-            "fit_script": str(here / "fit_lattice_contact_model_2.py"),
+            "fit_script": str(here / "fit_lattice_contact_model_parallel.py"),
             "remd_script": quick_test_remd_script(here),
             "output_root": str(tmp / "out"),
             # saturating_cooperative_contact is included so the nested-term
