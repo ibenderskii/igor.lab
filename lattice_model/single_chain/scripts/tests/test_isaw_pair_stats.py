@@ -2,7 +2,7 @@
 """Tests for isaw_pair_stats.py: brute force, repo cross-checks, multichain rules,
 bond codes, and kernel quadrature.
 
-Run from anywhere:  python "SAWs/updated/ISAW Project/test_isaw_pair_stats.py"
+Run from anywhere:  python lattice_model/single_chain/scripts/tests/test_isaw_pair_stats.py
 """
 from __future__ import annotations
 
@@ -11,13 +11,16 @@ from pathlib import Path
 
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]  # single_chain/scripts
 sys.path.insert(0, str(HERE))
 import isaw_pair_stats as ps  # noqa: E402
 import lattice_bending as lb  # noqa: E402
 
-AGG = HERE.parent / "Aggregation Project"
+AGG = HERE.parents[1] / "multichain" / "scripts"
 HAVE_MC = (AGG / "multichain_state.py").is_file()
+# In the repo the multichain oracle must be found (a stale path silently drops those checks);
+# a standalone copy without lattice_model/multichain/ still runs the rest.
+assert HAVE_MC or HERE.parents[1].name != "lattice_model", f"multichain oracle missing: {AGG}"
 if HAVE_MC:
     sys.path.append(str(AGG))
     import multichain_state as mst  # noqa: E402

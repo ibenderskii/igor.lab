@@ -5,7 +5,7 @@ bins -- the noisiest number in the run.  This prints the whole tail slope
 profile plus each window's empirical mode, so --tail_slope for the next run is
 chosen from where the statistics actually are rather than extrapolated.
 
-    python reanalyse_tail.py pilot_44.npz
+    python reanalyse_tail.py ../data/pilots/pilot_44.npz   (that file is also the default)
 """
 import os
 import sys
@@ -96,4 +96,5 @@ def main(path):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "pilot_44.npz")
+    main(sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "pilots", "pilot_44.npz"))

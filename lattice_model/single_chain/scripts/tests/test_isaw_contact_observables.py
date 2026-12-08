@@ -15,7 +15,7 @@ import tempfile
 import numpy as np
 import pytest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # single_chain/scripts
 
 import isaw_contact_observables as ico
 import remd_uniform_chain_2_new as remd

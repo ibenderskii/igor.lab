@@ -12,7 +12,7 @@
    CSV gets a "reptation" row per lane.
 5. run_chain_length_transfer.py forwards --reptation-fraction only when given.
 
-Run:  python SAWs/updated/auto/tests/test_reptation.py
+Run:  python lattice_model/single_chain/scripts/tests/test_reptation.py
 """
 from __future__ import annotations
 

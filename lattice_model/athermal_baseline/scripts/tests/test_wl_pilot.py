@@ -11,6 +11,7 @@ import numpy as np
 
 
 AUTO_DIR = Path(__file__).resolve().parents[1]
+TARGET_DIR = AUTO_DIR.parents[2] / "guest_data" / "Bongalonta_REMD"
 if str(AUTO_DIR) not in sys.path:
     sys.path.insert(0, str(AUTO_DIR))
 
@@ -32,7 +33,7 @@ class WangLandauPilotTests(unittest.TestCase):
 
     def test_upper_tail_regression(self) -> None:
         metrics = _upper_tail_metrics(
-            AUTO_DIR / "remd_distributions_44mer.npz", 43, 33
+            TARGET_DIR / "remd_distributions_44mer.npz", 43, 33
         )
         self.assertAlmostEqual(metrics["mean"], 0.017307, delta=3e-5)
         self.assertAlmostEqual(metrics["max"], 0.047380, delta=3e-5)

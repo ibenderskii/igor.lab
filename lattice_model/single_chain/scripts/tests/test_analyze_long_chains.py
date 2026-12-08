@@ -10,7 +10,7 @@
    directly; Kirkwood R_h equals a scipy pdist recount.
 4. Helpers: chi peak (parabola), Rg^2/N crossing (lines), T_theta = h/(s-0.269).
 
-Run:  python SAWs/updated/auto/tests/test_analyze_long_chains.py
+Run:  python lattice_model/single_chain/scripts/tests/test_analyze_long_chains.py
 """
 from __future__ import annotations
 

@@ -2,7 +2,7 @@ name
 
 clc;  % optional
 disp('Starting…');
-base = "C:\Users\ibend\data\PNIPAM_300kda_20_1_60_T_Ramps";
+base = string(fullfile(fileparts(mfilename('fullpath')), '..', 'data', 'PNIPAM_300kda_20_1_60_T_Ramps'));
 folders = dir(base);
 folders = folders([folders.isdir]);
 folders = folders(~ismember({folders.name},{'.','..'}));

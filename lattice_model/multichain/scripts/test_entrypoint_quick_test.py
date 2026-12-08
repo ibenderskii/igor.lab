@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Entry-point regression: the single-chain Aggregation script must run directly.
 
-    python "SAWs/updated/Aggregation Project/remd_uniform_chain_2_new.py" --quick-test
+    python lattice_model/multichain/scripts/remd_uniform_chain_2_new.py --quick-test
 
 must succeed from the repository root WITHOUT the caller setting
 ``ISAW_PROJECT_DEFINITIONS`` or ``PYTHONPATH`` by hand.  The script locates the
 authoritative ``project_definitions.json`` and ``extract_contact_motif_features``
-(which live in the sibling ``ISAW Project`` directory) via paths derived from
-``__file__``; a regression there reintroduces the schema-resolution crash that
+(copies kept next to it, identical to lattice_model/single_chain/scripts) via
+paths derived from ``__file__``; a regression there reintroduces the schema-resolution crash that
 aborts the run before ``check_definitions_consistency`` even starts.
 """
 import os
@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-# repo_root/SAWs/updated/Aggregation Project/<this file>
+# repo_root/lattice_model/multichain/scripts/<this file>
 _SCRIPT = Path(__file__).resolve().parent / "remd_uniform_chain_2_new.py"
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 

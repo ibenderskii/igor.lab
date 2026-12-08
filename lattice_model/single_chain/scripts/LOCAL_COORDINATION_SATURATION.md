@@ -19,18 +19,19 @@ enabled, remains the separate additive term `kappa_bend*n_bend`.
 
 ## 1. Generate the fitting baseline
 
-Run `single_chain_wang_landau.py` as usual. For the supplied 30-mer suite
-configuration, the matching default production command is:
+Run `single_chain_wang_landau.py` (in `lattice_model/athermal_baseline/scripts`) as usual. For
+the supplied 30-mer suite configuration, the matching default production command, run from
+that folder, is:
 
 ```bash
 python single_chain_wang_landau.py \
-  --N 30 --target_npz remd_distributions_30mer.npz --dist_dir dists \
+  --N 30 --target_npz ../../../guest_data/Bongalonta_REMD/remd_distributions_30mer.npz --dist_dir ../data \
   --n_workers 12 --steps_per_worker 400000000 --base_seed 42
 ```
 
 This writes
-`dists/single_chain_wang_landau_N30_workers12_steps400000000_seed42.npz`, the
-baseline named by `config_local_coordination_30.json`. If any filename-forming
+`lattice_model/athermal_baseline/data/single_chain_wang_landau_N30_workers12_steps400000000_seed42.npz`,
+the baseline named by `config_local_coordination_30.json` (not committed; generate it first). If any filename-forming
 production option changes, update the config path to the emitted `DIST_FILE`.
 
 Adaptive Wang-Landau learning is unchanged. During the existing frozen-weight
@@ -49,11 +50,11 @@ version 2 and include the coordination samples. A version-1 checkpoint that
 already contains samples is rejected because those historical conformations
 cannot be reconstructed honestly.
 
-## 2. Fit in `auto`
+## 2. Fit in `lattice_model/single_chain/scripts`
 
 ```bash
 python fit_lattice_contact_model_2.py \
-  --remd remd_distributions_30mer.npz \
+  --remd ../../../guest_data/Bongalonta_REMD/remd_distributions_30mer.npz \
   --baseline path/to/wang_landau_baseline.npz \
   --contact_offset 29 \
   --model local_coordination_saturation \

@@ -25,7 +25,7 @@ import numpy as np
 
 LEGACY_BASELINE_FILES = {
     30: "RnBaseline30.npz",
-    44: "RnBaseline.npz",
+    44: "RnBaseline44.npz",
     60: "RnBaseline60.npz",
 }
 

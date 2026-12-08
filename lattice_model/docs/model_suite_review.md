@@ -1,5 +1,10 @@
 # Lattice model suite code review
 
+> Historical (June 2026). Reviews the legacy `run_model_suite.py` / `remd_uniform_chain_new.py`
+> (now in `lattice_model/outdated/legacy_SAWs_updated_root/`); `fit_lattice_contact_model.py` and
+> `model_suite_config.json` were never committed. The current suite is
+> `lattice_model/single_chain/scripts/run_model_suite_2.py`.
+
 ## Result
 
 The three scripts now form a working end-to-end pipeline:

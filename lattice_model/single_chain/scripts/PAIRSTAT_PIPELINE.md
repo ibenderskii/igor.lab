@@ -1,6 +1,6 @@
 # Pairstat pipeline: an MD-consistent contact observable
 
-The full plan, motivation and review are in `../PAIRSTAT_REFIT_PLAN.md`. This file is the how-to.
+The full plan, motivation and review are in `PAIRSTAT_REFIT_PLAN.md`. This file is the how-to.
 
 ## Why
 
@@ -34,8 +34,8 @@ All three assumptions are wrong for these definitions. The mismatch over-compact
 
 | File | Role |
 |---|---|
-| `ISAW Project/isaw_pair_stats.py` | pair counts by contour-separation class × d², bond codes, deterministic kernel quadrature, periodic-box variant |
-| `single_chain_umbrella_sampling.py` | `--save_bond_codes`: per-sample configurations plus WHAM weights (sidecar) |
+| `isaw_pair_stats.py` | pair counts by contour-separation class × d², bond codes, deterministic kernel quadrature, periodic-box variant |
+| `../../athermal_baseline/scripts/single_chain_umbrella_sampling.py` | `--save_bond_codes`: per-sample configurations plus WHAM weights (sidecar) |
 | `build_pairstat_baseline.py` | Phase 2: conditional means (kernel-independent) and per-kernel joint tables, from umbrella samples or an athermal linear-bias ladder |
 | `calibrate_contact_kernel.py` | Phase 3: Rg-free calibration of (a_c, ell, s_loc) by T-flatness of the implied Rg scale |
 | `fit_pairstat_contact_model.py` | Phase 4/5: fits with the legacy model contract; robustness suite |
@@ -44,8 +44,8 @@ All three assumptions are wrong for these definitions. The mismatch over-compact
 | `analyze_long_chains.py` | long-chain predictions from target-free transfer runs: Rg, Ree, Var(m)/N peak T_c(N), Rg²/N crossings vs T_θ = h/(s−0.269) (hs), MD-equivalent contacts (both definitions), Kirkwood R_h |
 | `pairstat_common.py` | shared helpers |
 | `targets_yagasaki/` | Yagasaki 48/96-mer targets (script, manifest, README) |
-| `pairstat_jobs/` | Midway3 sbatch templates; **submit only after review** |
-| `tests/test_umbrella_bond_codes.py`, `tests/test_pairstat_legacy_equivalence.py`, `tests/test_pairstat_transfer_smoke.py`, `tests/test_pairstat_fit_no_local_term.py`, `tests/test_analyze_long_chains.py`, `tests/test_kernel_grid_long_chains.py`, `ISAW Project/test_isaw_pair_stats.py` | tests |
+| `jobs/` (+ `../../athermal_baseline/scripts/jobs/p2_umbrella_bondcodes.sbatch`) | Midway3 sbatch templates; submit from the `scripts/` folder as `sbatch jobs/<name>.sbatch`; **submit only after review** |
+| `../../athermal_baseline/scripts/tests/test_umbrella_bond_codes.py`, `tests/test_pairstat_legacy_equivalence.py`, `tests/test_pairstat_transfer_smoke.py`, `tests/test_pairstat_fit_no_local_term.py`, `tests/test_analyze_long_chains.py`, `tests/test_kernel_grid_long_chains.py`, `tests/test_isaw_pair_stats.py` | tests |
 
 ## Steps
 
@@ -59,14 +59,14 @@ All three assumptions are wrong for these definitions. The mismatch over-compact
    **Gate 2:** the builder raises unless P0(m) and P0(m, Rg) equal the umbrella output (tolerance 1e-10). Separately, compare the athermal ⟨m⟩ and Rg with the existing umbrella baselines. For N = 48 and 96, the athermal ladder can be used instead (`--source ladder`): run `remd_uniform_chain_2_new.py --model hs --params 1000,3` on a 32-temperature ladder with b from +0.30 to −0.97, `--save-configurations`. Cross-validate it against umbrella at N=44 first.
 2. **Phase 3: calibration.**
 
-       python calibrate_contact_kernel.py --dataset ian44:pairstat/N44_condmeans.npz:remd_distributions_44mer.npz:ian_switching ... \
+       python calibrate_contact_kernel.py --dataset ian44:pairstat/N44_condmeans.npz:../../../guest_data/Bongalonta_REMD/remd_distributions_44mer.npz:ian_switching ... \
            --dataset yag48:pairstat/N48_condmeans.npz:targets_yagasaki/yagasaki_48mer_T280-360_t500-1500ns.npz:yagasaki_step \
            --a-c 0.45:0.65:0.01 --ell 0:0.30:0.02 --s-loc 4,5,6 --family-consistency --outdir calib
 
    **Gate 3:** CV ≤ 1% for every dataset at one shared geometry, not on a grid edge. Note that T-flatness alone constrains (a_c, ell) only weakly; many geometries give CV < 0.5%. Use `--family-consistency` and the distribution-level fits (step 3) to choose. Then rebuild the tables for the chosen kernel (the builder is cheap).
 3. **Phase 5: refits** (64 temperatures, λ_Rg = 0.5):
 
-       python fit_pairstat_contact_model.py --target remd_distributions_44mer.npz \
+       python fit_pairstat_contact_model.py --target ../../../guest_data/Bongalonta_REMD/remd_distributions_44mer.npz \
            --tables pairstat/N44_ian_switching_ac0.5300_l0.0800_s6_tables.npz --model hs --local-term fit \
            --n-restarts 8 --init-from-fit-summary <legacy fit_summary.json> \
            --bootstrap 200 --workers 32 --splits --rg-weight-scan 0,0.1,0.25,0.5,1,2,4 --hessian --outdir refit/N44/hs
@@ -76,7 +76,7 @@ All three assumptions are wrong for these definitions. The mismatch over-compact
 4. **Phase 6: transfer** (training λ and v are carried, never refitted):
 
        python run_chain_length_transfer.py --N 60 --fit-summary N44=refit/N44/hs/fit_summary.json ... \
-           --target-npz remd_distributions_60mer.npz --target-observable pairstat --target-definition ian_switching \
+           --target-npz ../../../guest_data/Bongalonta_REMD/remd_distributions_60mer.npz --target-observable pairstat --target-definition ian_switching \
            --seeds 1,2,3,4,5,6,7,8,9,10 --n-workers 32 --outdir transfer_pairstat_44_to_60
 
    For the Yagasaki 48 or 96 targets use `--target-definition yagasaki_step`. That definition has no local pairs, and the kernel geometry is taken from the fit summary. N must be > 15 when configurations are saved, because of the REMD structural-bin validation.

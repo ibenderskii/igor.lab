@@ -10,7 +10,7 @@
    Checks the pairstat outputs, the carried local term, and that the offset
    option is rejected in pairstat mode.
 
-Run:  python SAWs/updated/auto/tests/test_pairstat_transfer_smoke.py
+Run:  python lattice_model/single_chain/scripts/tests/test_pairstat_transfer_smoke.py
 """
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ import numpy as np
 AUTO = Path(__file__).resolve().parents[1]
 REPO = AUTO.parents[2]
 sys.path.insert(0, str(AUTO))
+sys.path.append(str(AUTO.parents[1] / "athermal_baseline" / "scripts"))  # single_chain_umbrella_sampling
 import run_chain_length_transfer as rct  # noqa: E402
 import single_chain_umbrella_sampling as us  # noqa: E402
 
@@ -35,9 +36,15 @@ PY = sys.executable
 
 
 def committed_transfer_module(tmp: Path):
-    src = subprocess.run(["git", "-C", str(REPO), "show", "HEAD:SAWs/updated/auto/run_chain_length_transfer.py"],
+    rel = "lattice_model/single_chain/scripts/run_chain_length_transfer.py"
+    src = subprocess.run(["git", "-C", str(REPO), "show", f"HEAD:{rel}"],
                          capture_output=True, text=True)
     if src.returncode != 0:
+        if subprocess.run(["git", "-C", str(REPO), "rev-parse", "--is-inside-work-tree"],
+                          capture_output=True).returncode == 0:
+            # inside a checkout the committed script must resolve; a stale path here
+            # would silently skip the fingerprint comparison
+            raise AssertionError(f"git show HEAD:{rel} failed: {src.stderr.strip()}")
         return None
     p = tmp / "rct_committed.py"; p.write_text(src.stdout)
     spec = importlib.util.spec_from_file_location("rct_committed", p)

@@ -225,7 +225,7 @@ class PullMoveWeightZeroTests(unittest.TestCase):
     change to move selection cannot slip through unnoticed.
     """
 
-    # Regenerate with, from SAWs/updated/auto:
+    # Regenerate with, from lattice_model/athermal_baseline/scripts:
     #
     #   python -c "
     #   import numpy as np, single_chain_wang_landau as wl

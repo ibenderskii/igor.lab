@@ -12,7 +12,7 @@
    inputs and must agree on parameters and objective.
 6. The ian_switching tables give a self-consistent fit with the local term free.
 
-Run:  python SAWs/updated/auto/tests/test_pairstat_legacy_equivalence.py
+Run:  python lattice_model/single_chain/scripts/tests/test_pairstat_legacy_equivalence.py
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ import numpy as np
 
 AUTO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(AUTO))
+sys.path.append(str(AUTO.parents[1] / "athermal_baseline" / "scripts"))  # single_chain_umbrella_sampling
 import single_chain_umbrella_sampling as us  # noqa: E402
 import fit_lattice_contact_model_parallel as legacy  # noqa: E402
 import fit_pairstat_contact_model as fp  # noqa: E402

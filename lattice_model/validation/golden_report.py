@@ -2,7 +2,7 @@
 """Compare a baseline and a candidate run_cases.py output tree, case by case.
 
     python golden_report.py --baseline B --candidate C \
-        --baseline-code <baseline SAWs/updated> --candidate-code <candidate SAWs/updated>
+        --baseline-code <baseline code root> --candidate-code <candidate code root>
 
 Two checks, both required to pass:
 
@@ -27,6 +27,23 @@ sys.path.insert(0, str(HERE))
 import compare_outputs as co  # noqa: E402
 import run_cases as rc  # noqa: E402
 
+# Script folders that play the same role in the two repository layouts (lattice_model/ since
+# 2026-12, SAWs/updated/ before).  Paths recorded in outputs (e.g. command_line, definitions
+# provenance) under these folders normalize to one token per role, so a baseline in the old
+# layout compares against a candidate in the new one.  Numeric comparison is unaffected.
+LAYOUT_ROLES = {"<SINGLE_CHAIN>": ("single_chain/scripts", "auto", "ISAW Project"),
+                "<MULTICHAIN>": ("multichain/scripts", "Aggregation Project")}
+
+
+def layout_aliases(code_root: Path):
+    out = []
+    for token, rels in LAYOUT_ROLES.items():
+        for rel in rels:
+            if (code_root / rel).is_dir():
+                out.append((str((code_root / rel).resolve()), "<CODE>/" + token))
+    return out
+
+
 CROSS_WORKER_IGNORES = [r"execution", r"n_workers", r"workers", r"worker_source",
                         r"command_line", r"command"]
 
@@ -48,7 +65,8 @@ def main(argv=None) -> int:
     ap.add_argument("--cases", default="", help="comma-separated fnmatch patterns of case names (default: all)")
     args = ap.parse_args(argv)
     B, C = Path(args.baseline).resolve(), Path(args.candidate).resolve()
-    norm = [(str(Path(args.baseline_code).resolve()), "<CODE>"),
+    norm = layout_aliases(Path(args.baseline_code)) + layout_aliases(Path(args.candidate_code)) + [
+            (str(Path(args.baseline_code).resolve()), "<CODE>"),
             (str(Path(args.candidate_code).resolve()), "<CODE>"),
             (str(B), "<OUT>"), (str(C), "<OUT>")]
     lines, ok_all = [], True

@@ -1,7 +1,7 @@
 # Local coordination saturation in aggregation
 
 The registry model `local_coordination_saturation` consumes the fit summary
-written by `../auto/fit_lattice_contact_model_parallel.py`. Its single- and
+written by `../../single_chain/scripts/fit_lattice_contact_model_parallel.py`. Its single- and
 multichain Hamiltonian is
 
 ```text
@@ -112,4 +112,4 @@ v1. Per-bead degrees are not stored in snapshots;
 coordinates and `L`, and reads v1 files as well.
 
 The complete baseline-generation and single-chain fitting workflow is in
-[`../auto/LOCAL_COORDINATION_SATURATION.md`](../auto/LOCAL_COORDINATION_SATURATION.md).
+[`../../single_chain/scripts/LOCAL_COORDINATION_SATURATION.md`](../../single_chain/scripts/LOCAL_COORDINATION_SATURATION.md).

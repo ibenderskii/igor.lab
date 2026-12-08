@@ -1,15 +1,15 @@
 {
-  "target_remd": "remd_distributions_30mer.npz",
+  "target_remd": "../../../guest_data/Bongalonta_REMD/remd_distributions_30mer.npz",
   "fit_script": "fit_lattice_contact_model_2.py",
   "remd_script": "remd_uniform_chain_2_new.py",
-  "output_root": "local_coordination_model_suite_output_30mer",
+  "output_root": "../data/model_suite_runs/local_coordination_model_suite_output_30mer",
   "models": [
     "local_coordination_saturation"
   ],
   "baselines": [
     {
       "name": "wang_landau_local_coordination_30mer",
-      "path": "dists/single_chain_wang_landau_N30_workers12_steps400000000_seed42.npz",
+      "path": "../../athermal_baseline/data/single_chain_wang_landau_N30_workers12_steps400000000_seed42.npz",
       "contact_offset": 29,
       "rg_scale": 0.46320503312590167
     }

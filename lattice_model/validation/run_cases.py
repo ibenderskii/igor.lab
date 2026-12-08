@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """Run the seeded golden-output cases against one code tree.
 
-    python run_cases.py --code-root <.../SAWs/updated> --out <dir> \
-        [--data-root <.../SAWs/updated>] [--inputs <dir>] \
+    python run_cases.py --code-root <.../lattice_model> --out <dir> \
+        [--data-root <repo root>] [--inputs <dir>] \
         [--cases PATTERN[,PATTERN...]] [--workers 1,2] [--list]
 
 ``--code-root`` selects WHICH implementation runs (e.g. a git worktree of the
@@ -34,6 +34,35 @@ from pathlib import Path
 from typing import Callable, Dict, List
 
 HERE = Path(__file__).resolve().parent
+# Script locations relative to --code-root: the lattice_model/ layout first, then the
+# pre-2026-12 SAWs/updated/ layout, so one run_cases.py can drive both kinds of tree
+# (golden_check.sh compares a baseline ref against the working tree).
+SCRIPTS = {
+    "fitter": ("single_chain/scripts/fit_lattice_contact_model_parallel.py",
+               "auto/fit_lattice_contact_model_parallel.py"),
+    "remd": ("single_chain/scripts/remd_uniform_chain_2_new.py", "auto/remd_uniform_chain_2_new.py"),
+    "multichain": ("multichain/scripts/remd_multichain.py", "Aggregation Project/remd_multichain.py"),
+}
+# Real 44-mer inputs relative to --data-root (repo root), same order of preference.
+DATA = {
+    "remd44": ("guest_data/Bongalonta_REMD/remd_distributions_44mer.npz",
+               "Aggregation Project/remd_distributions_44mer.npz"),
+    "baseline44": ("lattice_model/athermal_baseline/data/RnBaseline44.npz",
+                   "Aggregation Project/RnBaseline44.npz"),
+}
+
+
+def _first(root: Path, rels) -> Path:
+    for rel in rels:
+        if (root / rel).exists():
+            return root / rel
+    return root / rels[0]
+
+
+def script_path(code: Path, key: str) -> Path:
+    return _first(code, SCRIPTS[key])
+
+
 RG_SCALE = "0.4632050331259017"
 
 # ---------------------------------------------------------------------------
@@ -42,13 +71,12 @@ RG_SCALE = "0.4632050331259017"
 # ---------------------------------------------------------------------------
 
 def _fitter(ctx) -> List[str]:
-    return [str(ctx["code"] / "auto" / "fit_lattice_contact_model_parallel.py")]
+    return [str(script_path(ctx["code"], "fitter"))]
 
 
 def _real44(ctx) -> List[str]:
-    agg = ctx["data"] / "Aggregation Project"
-    return ["--remd", str(agg / "remd_distributions_44mer.npz"),
-            "--baseline", str(agg / "RnBaseline44.npz"), "--contact_offset", "43",
+    return ["--remd", str(_first(ctx["data"], DATA["remd44"])),
+            "--baseline", str(_first(ctx["data"], DATA["baseline44"])), "--contact_offset", "43",
             "--rg-scale", RG_SCALE]
 
 
@@ -108,7 +136,7 @@ def fit_hsq10(ctx):
 
 
 def _remd(ctx, n, model, params, extra=()) -> List[str]:
-    return [str(ctx["code"] / "auto" / "remd_uniform_chain_2_new.py"),
+    return [str(script_path(ctx["code"], "remd")),
             "--N", str(n), "--model", model, "--params", params,
             "--temps", "280,300,320,340,360", "--steps-per-swap", "200", "--n-cycles", "40",
             "--seed", "11", "--burnin-frac", "0.5", "--rg-bins", "20", "--rg-scale", RG_SCALE,
@@ -157,7 +185,7 @@ def remdpl_lcs(ctx):
 
 
 def _mc(ctx, model, params, extra=()) -> List[str]:
-    return [str(ctx["code"] / "Aggregation Project" / "remd_multichain.py"),
+    return [str(script_path(ctx["code"], "multichain")),
             "--n-chains", "3", "--N", "12", "--box-size", "8",
             "--temps", "290,320,350,380", "--n-cycles", "12",
             "--local-sweeps-per-swap", "1", "--translation-sweeps-per-swap", "1",
@@ -203,9 +231,9 @@ CASES: Dict[str, Callable] = {
 # and the multichain sampler are invariant across 1 vs 2.
 FAMILY_WORKERS = {"fit": "1,2", "remd": "1,2,3", "remdpl": "1", "mc": "1,2"}
 CROSS_WORKER_PAIRS = {"fit": (1, 2), "remd": (2, 3), "mc": (1, 2)}
-# Case families that need a feature: (script relative to the code root, marker
-# string that must appear in it).  Cases are skipped when the marker is absent.
-FAMILY_REQUIRES = {"remdpl": ("auto/remd_uniform_chain_2_new.py", "--rng-scheme")}
+# Case families that need a feature: (SCRIPTS key, marker string that must appear
+# in that script).  Cases are skipped when the marker is absent.
+FAMILY_REQUIRES = {"remdpl": ("remd", "--rng-scheme")}
 # Cross-scheme equivalences: <family>_<x>_w<a> must equal <target>_<x>_w<b>.
 CROSS_SCHEME_PAIRS = {"remdpl": ("remd", 1, 2)}
 
@@ -236,9 +264,10 @@ def select(patterns: List[str]) -> List[str]:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--code-root", help="SAWs/updated directory of the implementation to run")
-    ap.add_argument("--data-root", default=str(HERE.parent),
-                    help="SAWs/updated directory providing input data (default: this tree)")
+    ap.add_argument("--code-root", help="lattice_model/ (or legacy SAWs/updated/) directory of "
+                    "the implementation to run")
+    ap.add_argument("--data-root", default=str(HERE.parents[1]),
+                    help="repository root providing input data (default: this checkout)")
     ap.add_argument("--inputs", default=None,
                     help="directory from make_inputs.py (default: <out>/../inputs, generated if missing)")
     ap.add_argument("--out")
@@ -279,7 +308,7 @@ def main(argv=None) -> int:
     for name in names:
         req = FAMILY_REQUIRES.get(family(name))
         if req is not None:
-            script = code / req[0]
+            script = script_path(code, req[0])
             if not script.is_file() or req[1] not in script.read_text(encoding="utf-8", errors="replace"):
                 print(f"{name:22s}   skipped (code tree has no {req[1]})", flush=True)
                 continue

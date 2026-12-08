@@ -10,10 +10,12 @@
 #SBATCH --mem=48G
 #SBATCH --time=36:00:00
 #
-# TEMPLATE -- review before submitting (Appendix A of PAIRSTAT_REFIT_PLAN.md).
+# TEMPLATE -- review before submitting (Appendix A of
+# lattice_model/single_chain/scripts/PAIRSTAT_REFIT_PLAN.md).
 # Phase 2: rerun an athermal umbrella baseline WITH per-sample bond codes.
 #
-#   sbatch --export=ALL,N=44 p2_umbrella_bondcodes.sbatch
+# Submit from lattice_model/athermal_baseline/scripts (the job runs there):
+#   sbatch --export=ALL,N=44 jobs/p2_umbrella_bondcodes.sbatch
 #
 # UMBRELLA_ARGS must be copied verbatim from the Oct-2026 job that produced
 # AthermalBase/umbrella_runs/N${N}/RnBaseline${N}_umbrella.npz (m_max, k, spacing,

@@ -25,15 +25,14 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 _HERE = Path(__file__).resolve().parent
-_ISAW = _HERE.parent / "ISAW Project"
-if _ISAW.is_dir() and str(_ISAW) not in sys.path:
-    sys.path.append(str(_ISAW))
+if str(_HERE) not in sys.path:
+    sys.path.append(str(_HERE))  # isaw_pair_stats.py sits next to this file
 try:
     import isaw_pair_stats as ps  # noqa: E402
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
-        "isaw_pair_stats.py not found; it lives in 'SAWs/updated/ISAW Project' next to "
-        "this 'auto' directory. Keep the two directories siblings when copying to scratch."
+        "isaw_pair_stats.py not found; it lives next to this file in "
+        "lattice_model/single_chain/scripts. Copy the two files together."
     ) from exc
 
 PAIRSTAT_TABLE_SCHEMA = "pairstat_tables_v1"

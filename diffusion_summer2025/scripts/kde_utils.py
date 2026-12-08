@@ -67,6 +67,6 @@ def load_kde_as_u0(pkl_path, T, r, R_domain=None, shift_min_to_zero=True):
 
 # --- example usage ---
 # r = np.linspace(0, R, Nr)  # your existing grid
-# u = load_kde_as_u0(r"C:\Users\ibend\data\rg_kde_data_44mer.pkl", 350, r, R_domain=R)
+# u = load_kde_as_u0(Path(__file__).resolve().parents[1] / "data" / "rg_kde_data_44mer.pkl", 350, r, R_domain=R)
 # then set solver state:
 # u_current = u.copy()

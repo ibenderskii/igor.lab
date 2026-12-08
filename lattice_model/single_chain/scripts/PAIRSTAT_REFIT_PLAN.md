@@ -6,7 +6,12 @@ This file has three parts:
 - **Part B** is the pre-implementation review. Its corrections override Part A where they differ.
 - **Part C** is the implementation status on branch `feature/pairstat-observable`.
 
-How to run each phase is in `auto/PAIRSTAT_PIPELINE.md`.
+How to run each phase is in `PAIRSTAT_PIPELINE.md` (same folder).
+
+> Paths updated for the 2026-12 layout: files formerly in `auto/` and the ISAW library are in this
+> folder (`lattice_model/single_chain/scripts`), the umbrella sampler is in
+> `../../athermal_baseline/scripts`, the multichain code in `../../multichain/scripts`.
+> `mw3_umbrella_runs/`, `yag_work/` etc. are Midway/Cowork run folders, not repo paths.
 
 ---
 
@@ -134,11 +139,11 @@ Phases 1 and 3 can start immediately. Phase 2 is the only expensive one.
 **Goal.** One authoritative implementation that returns n[class, d²] per configuration, for single chains (open space) and multichain boxes (periodic).
 
 **Steps:**
-1. Create `ISAW Project/isaw_pair_stats.py`, starting from `yag_work/contact_recount/contact_shells.py`. Add `pair_d2_histogram(coords, sep_edges, d2_max=64)` for single chains, and `multichain_pair_d2_histogram(coords_unwrapped, L, sep_edges, d2_max)` returning intra (by chain) and inter counts.
+1. Create `isaw_pair_stats.py`, starting from `yag_work/contact_recount/contact_shells.py`. Add `pair_d2_histogram(coords, sep_edges, d2_max=64)` for single chains, and `multichain_pair_d2_histogram(coords_unwrapped, L, sep_edges, d2_max)` returning intra (by chain) and inter counts.
 2. Keep `contact_shells` as a thin view (d² = 1, 2, 3) so the existing reference scripts keep working.
 3. Add `bond_codes(coords)` and `coords_from_bond_codes(codes)`: a lossless uint8 encoding (index of the unit bond vector among the 6), N−1 bytes per configuration. This is the storage format for Phase 2.
 4. Add `kernel_weights(definition, a_c, ell, d2_values, n_mc, seed)`. It is deterministic (fixed seed, fixed n_mc ≥ 10⁶) and cached; its output includes the MC standard error per weight.
-5. Make the Aggregation Project use the same file, via a copy plus a checksum test (`test_isaw_copies_identical.py`), or via an import path. Stale copies caused the `model_api_version` problem before.
+5. Make the multichain code use the same file, via a copy plus a checksum test (`test_isaw_copies_identical.py`), or via an import path. Stale copies caused the `model_api_version` problem before.
 
 **Multichain rules** (already enforced in `contact_shells.py`; keep them):
 - minimum image on wrapped sites only, never cross-chain unwrapped differences;
@@ -164,13 +169,13 @@ Phases 1 and 3 can start immediately. Phase 2 is the only expensive one.
 
 **Goal.** Athermal baselines P0 that carry, per retained sample: m, Rg_lattice, bends, the coordination histogram (for lcs), the window and walker labels, the WHAM log-weight, and the bond codes. The pair statistics are recomputed from the bond codes offline.
 
-**Sampler change** (`auto/single_chain_umbrella_sampling.py`):
+**Sampler change** (`../../athermal_baseline/scripts/single_chain_umbrella_sampling.py`):
 1. In `advance_walker`, at each sample (the `step % sample_every` branch), append `bond_codes(chain)`.
 2. Add `"bond_code_samples"` to `SAMPLE_KEYS`. This uses the existing all-keys-or-none `append_samples` discipline, so a bond-code row can never slip relative to its window label.
 3. Save `bond_code_samples` (uint8, n_samples × (N−1)), the per-sample WHAM log-weight, and `pair_stats_schema` metadata. Add a CLI flag `--save_bond_codes` (default on for new runs). Write to a **new** file name, `RnBaseline{N}_umbrella_pairstats.npz`; never overwrite existing baselines.
 4. Storage: N=60, 7.2·10⁶ samples × 59 B ≈ 0.43 GB; N=44 ≈ 0.21 GB; N=30 ≈ 0.21 GB. That is acceptable on scratch. If memory is tight in the sampler, write in chunks to HDF5 instead of building one NPZ.
 
-**Offline post-processing** (`auto/build_pairstat_baseline.py`, new):
+**Offline post-processing** (`build_pairstat_baseline.py`, new):
 1. Reconstruct coordinates in chunks, compute n[class, d²] (uint16), and assert m(recount) == `contact_samples` for every sample.
 2. Write `RnBaseline{N}_pairstats.h5` with per-sample arrays and the definition metadata. At about 0.86 kB per sample in full, either keep the full table for a thinned calibration subset (about 5·10⁵ samples) or store per-sample kernel sums for a fixed kernel (§Phase 3), or both.
 
@@ -214,7 +219,7 @@ Phases 1 and 3 can start immediately. Phase 2 is the only expensive one.
 
 ---
 
-## Phase 4: Fitter changes (`auto/fit_lattice_contact_model_parallel.py`)
+## Phase 4: Fitter changes (`fit_lattice_contact_model_parallel.py`)
 
 **Design.** Add a `pairstat` contact-observable path parallel to the existing scalar and local-coordination paths. The existing paths must stay bit-identical.
 
@@ -336,7 +341,7 @@ Approval checkpoints: end of each gate (1–7), each with a short summary of wha
 
 | Item | Estimate |
 |---|---|
-| Umbrella baselines N = 30/44/60 | Same as the Oct-2026 umbrella runs (check `auto/mw3_umbrella_runs` logs). The bond-code overhead is negligible next to the pull-move sampler. |
+| Umbrella baselines N = 30/44/60 | Same as the Oct-2026 umbrella runs (check the Midway `mw3_umbrella_runs` logs). The bond-code overhead is negligible next to the pull-move sampler. |
 | Bond-code storage | N−1 bytes per sample: ~0.2–0.45 GB per N (30–60); ~0.7 GB per 7·10⁶ samples at N=96 |
 | Offline pair recount | O(N²) per sample; about 1.3·10¹⁰ pair operations at N=60. Minutes to under an hour chunked over 32 cores. |
 | Fits | Like the current suite; the reweighting cost per evaluation is similar to the lcs sparse path |
@@ -417,33 +422,33 @@ References above to `yag_work/...`, `REPORT §…` and `contact_recount/…` poi
 
 | Phase | Code | Status |
 |---|---|---|
-| 1 pair statistics | `ISAW Project/isaw_pair_stats.py` | Done. Classes \|i−j\| = 1…7, [8,11), [11,21), [21,∞) × d² ≤ 64 (54 values); bond codes; deterministic quadrature kernels; periodic multichain variant. |
-| 2 baselines | `auto/single_chain_umbrella_sampling.py --save_bond_codes`, `auto/build_pairstat_baseline.py` | Code done; production runs pending (Midway3). |
-| 3 calibration | `auto/calibrate_contact_kernel.py` | Code done; needs Phase-2 baselines. |
-| 4 fitter | `auto/fit_pairstat_contact_model.py` (new script; the legacy fitter is untouched) | Done. |
-| 5 refits | `auto/pairstat_jobs/p5_refit_pairstat.sbatch` | Template. |
-| 6 transfer | `auto/run_chain_length_transfer.py --target-observable pairstat`, `auto/pairstat_transfer.py` | Done. |
-| 7 scale recheck | `auto/implied_rg_scale.py` | Done. |
+| 1 pair statistics | `isaw_pair_stats.py` | Done. Classes \|i−j\| = 1…7, [8,11), [11,21), [21,∞) × d² ≤ 64 (54 values); bond codes; deterministic quadrature kernels; periodic multichain variant. |
+| 2 baselines | `../../athermal_baseline/scripts/single_chain_umbrella_sampling.py --save_bond_codes`, `build_pairstat_baseline.py` | Code done; production runs pending (Midway3). |
+| 3 calibration | `calibrate_contact_kernel.py` | Code done; needs Phase-2 baselines. |
+| 4 fitter | `fit_pairstat_contact_model.py` (new script; the legacy fitter is untouched) | Done. |
+| 5 refits | `jobs/p5_refit_pairstat.sbatch` | Template. |
+| 6 transfer | `run_chain_length_transfer.py --target-observable pairstat`, `pairstat_transfer.py` | Done. |
+| 7 scale recheck | `implied_rg_scale.py` | Done. |
 
 ## Verification (sandbox: numpy 1.21 / scipy 1.7; vermin: Python ≥ 3.8)
 
-- `ISAW Project/test_isaw_pair_stats.py`: 528 checks.
+- `tests/test_isaw_pair_stats.py`: 528 checks.
   - Brute force over separation classes, d² and the beyond-d2_max tail.
   - NN count and `lattice_bending.count_bends` cross-checks.
   - Bond-code round trip.
   - Quadrature vs Monte Carlo (5σ).
   - Multichain minimum image, self-images and box-shift invariance; d² = 1 counts equal the repo multichain oracle.
-- `auto/tests/test_umbrella_bond_codes.py`: 4076 checks.
+- `../../athermal_baseline/scripts/tests/test_umbrella_bond_codes.py`: 4076 checks.
   - The default output is identical to the committed sampler.
   - The output with `--save_bond_codes` is identical to the output without it.
   - Decoded configurations reproduce m, Rg, bends and coordination for every sample.
   - Weights reproduce c_prob; samples survive checkpoint/resume; mismatched resume settings are refused.
   - The existing `--self-test` also passes.
-- `auto/tests/test_pairstat_legacy_equivalence.py`.
+- `tests/test_pairstat_legacy_equivalence.py`.
   - The builder's P0(m) and P0(m, Rg) equal the umbrella output to 2e-15.
   - With the legacy kernel and the fixed local term, the pairstat objective equals the legacy objective (≤ 1e-10) for hs, sat and lcs at random parameters.
   - The two fitter CLIs agree to 10 digits in the objective and 6e-6 in parameters.
-- `auto/tests/test_pairstat_transfer_smoke.py`.
+- `tests/test_pairstat_transfer_smoke.py`.
   - Legacy REMD commands are identical to the committed script, so fingerprints are kept.
   - The pairstat transfer runs end to end, carries the training local term, rejects an offset, and `--analyze-only` reuses the runs.
 - Existing `tests/test_baseline_grids.py` and `tests/test_target_support.py` pass. A legacy-mode `--dry-run` with the Mw3Data fit summaries prints commands identical to the committed script.
@@ -463,4 +468,4 @@ References above to `yag_work/...`, `REPORT §…` and `contact_recount/…` poi
 - **Separate datasets.** Yagasaki's definition (md_min_separation = 6) has no local pairs whenever s_loc ≤ 6.
 - **Data-driven start.** The pairstat objective has degenerate local minima, where the local term absorbs the signal and b(T) runs to a bound. The fitter therefore adds a start from the contact-matched b*(T) line (`--no-data-start` restores the legacy start set). Use legacy warm starts as well.
 - **Small chains.** Configuration saving in `remd_uniform_chain_2_new.py` requires N > 15 (structural-bin validation); transfer targets satisfy this.
-- **Target files.** The Yagasaki target `.npz` files are binary and are not committed; regenerate them with `auto/targets_yagasaki/make_yagasaki_targets.py`.
+- **Target files.** The Yagasaki target `.npz` files are binary and are not committed; regenerate them with `targets_yagasaki/make_yagasaki_targets.py`.

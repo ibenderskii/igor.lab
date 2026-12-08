@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-_SCRIPT = Path(__file__).resolve().parent / "remd_uniform_chain_2_new.py"
+_SCRIPT = Path(__file__).resolve().parents[1] / "remd_uniform_chain_2_new.py"
 
 
 def _h5py_or_skip():

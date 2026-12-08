@@ -1,8 +1,8 @@
 {
-  "target_remd": "remd_distributions_30mer.npz",
+  "target_remd": "../../../guest_data/Bongalonta_REMD/remd_distributions_30mer.npz",
   "fit_script": "fit_lattice_contact_model_2.py",
   "remd_script": "remd_uniform_chain_2_new.py",
-  "output_root": "quart_model_suite_output_30mer",
+  "output_root": "../data/model_suite_runs/quart_model_suite_output_30mer",
 
   "models": [
     "hs",
@@ -14,7 +14,7 @@
   "baselines": [
     {
       "name": "final_joint_baseline_30mer",
-      "path": "RnBaseline30.npz",
+      "path": "../../athermal_baseline/data/RnBaseline30.npz",
       "contact_offset": 29,
       "rg_scale": 0.46320503312590167
     }

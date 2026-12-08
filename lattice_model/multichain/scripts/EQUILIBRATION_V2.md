@@ -209,7 +209,7 @@ Tests: `test_init_states.py` covers validity, refusals, identity across kernels 
 
 ## Changed and new files
 
-Branch `agg/equilibration-v2` (from `main` 982ec8c), all under `SAWs/updated/Aggregation Project/`.
+Branch `agg/equilibration-v2` (from `main` 982ec8c), all under `SAWs/updated/Aggregation Project/` (since the 2026-12 reorganisation: `lattice_model/multichain/scripts/`).
 
 | File | Status | What |
 |---|---|---|

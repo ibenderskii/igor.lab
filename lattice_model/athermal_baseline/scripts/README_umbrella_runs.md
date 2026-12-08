@@ -1,9 +1,14 @@
 # Running the umbrella athermal baseline sampler on RCC Midway2
 
+> Written for Midway2, September 2026 (formerly `README_midway2.md`). The
+> `sbatch_umbrella_*.sh` scripts it mentions were never committed, and
+> `verify_umbrella_fixes.py` is now in `lattice_model/outdated/athermal_baseline_2026-06_09/`.
+> Legacy `RnBaseline{30,44,60}.npz` live in `../data/`; REMD targets in `guest_data/Bongalonta_REMD/`.
+
 Files here: `sbatch_umbrella_44.sh`, `sbatch_umbrella_60.sh`, `inspect_umbrella.py`,
 `verify_umbrella_fixes.py`.
 
-Everything runs from `SAWs/updated/auto` — the sampler imports
+Everything runs from `lattice_model/athermal_baseline/scripts` — the sampler imports
 `single_chain_wang_landau`, which imports `baseline_grids` and `target_support`.
 
 ---
@@ -11,7 +16,7 @@ Everything runs from `SAWs/updated/auto` — the sampler imports
 ## 0. One-time checks on a login node
 
 ```bash
-cd ~/igor.lab/SAWs/updated/auto
+cd ~/igor.lab/lattice_model/athermal_baseline/scripts
 module load python/anaconda-2021.05
 python --version                      # expect 3.8.8
 python single_chain_umbrella_sampling.py --self-test

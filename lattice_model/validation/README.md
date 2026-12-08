@@ -17,9 +17,9 @@ These tools prove that a performance change leaves the science **bit-identical**
 ```bash
 cd igor.lab                                   # a git checkout with the candidate changes
 source /scratch/midway3/ibenderskii/midway3_common.sh   # on Midway3: the production environment
-bash SAWs/updated/validation/golden_check.sh -b origin/main   # ~25 min on one core for all cases
+bash lattice_model/validation/golden_check.sh -b origin/main   # ~25 min on one core for all cases
 #   -c 'fit_*'   restrict to some cases;   -o DIR   choose the work directory
-python -m pytest -q SAWs/updated/validation    # harness self-tests (seconds)
+python -m pytest -q lattice_model/validation    # harness self-tests (seconds)
 ```
 
 The result is printed and written to `<workdir>/golden_report.txt`. Every line must read `ok`, ending with `RESULT: ALL IDENTICAL`.

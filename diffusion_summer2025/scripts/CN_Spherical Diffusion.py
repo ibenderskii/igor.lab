@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 import numpy as np, argparse, matplotlib.pyplot as plt
+from pathlib import Path
 from numba import njit
 from kde_utils import load_kde_as_u0 
 from scipy.constants import Boltzmann as kB
@@ -65,7 +66,7 @@ if args.profile == 'gaussian':
 elif args.profile == 'shell':  # thin shell near 0.6 R
     p0 = np.exp(-((r-0.6*R)/0.02)**2)
 elif args.profile == 'given':
-    pkl_path = r"C:\Users\ibend\data\rg_kde_data_44mer.pkl"
+    pkl_path = str(Path(__file__).resolve().parents[1] / "data" / "rg_kde_data_44mer.pkl")
     T_sel = T
     p0 = load_kde_as_u0(pkl_path, T_sel, r, R)
 

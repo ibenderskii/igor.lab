@@ -1,5 +1,12 @@
 # Contact-number-quadratic models: implementation report
 
+> **Layout note (2026-12 reorganisation).** This record was written in the old layout. Folder names
+> below map as: `auto` → `lattice_model/single_chain/scripts` (athermal samplers:
+> `lattice_model/athermal_baseline/scripts`); `Aggregation Project` → `lattice_model/multichain/scripts`;
+> `ISAW Project` → `lattice_model/single_chain/scripts` (library) or
+> `lattice_model/outdated/isaw_structural_pilot_2026-07` (pilot); `SAWs/updated/tests` →
+> `lattice_model/outdated/legacy_SAWs_updated_root/tests`. See `REORG_MAP.csv` at the repo root.
+
 Adds two new contact potentials — `hs_m2_const` and `hs_m2_hs` — to the fitting
 and REMD pipeline, alongside a small generic potential interface that keeps
 the six existing linear models bit-for-bit unchanged.

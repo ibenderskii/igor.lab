@@ -4,7 +4,7 @@ close all
 
 
 %% Normalize every file and store each 2d array in a cell array
-path="C:\Users\ibend\data\PNIPAM_300kda_20_1_60_T_Ramps\1";
+path = string(fullfile(fileparts(mfilename('fullpath')), '..', 'data', 'PNIPAM_300kda_20_1_60_T_Ramps', '1'));
 cd(path);
 files = dir(fullfile(path, '*'));
 multiArray = {}; %cell(length(files), 1);
@@ -125,7 +125,7 @@ hold off;
 
 
 
-addpath('C:\Users\ibenderskii\Documents\MATLAB\');
+addpath('C:\Users\ibenderskii\Documents\MATLAB\');  % TODO(Igor): external functions?
 %guess parameters
 H = 4e5;
 R = 8.3144;

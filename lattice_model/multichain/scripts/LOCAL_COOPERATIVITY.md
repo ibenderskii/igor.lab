@@ -1,7 +1,7 @@
 # Local cooperativity and the restored intra/inter contact split
 
 Two changes to `remd_multichain.py`. Both are additive: the default behaviour of
-every existing run is unchanged, and all 358 tests in the Aggregation Project
+every existing run is unchanged, and all 358 tests in the Aggregation Project (now `lattice_model/multichain/scripts`)
 pass.
 
 ---

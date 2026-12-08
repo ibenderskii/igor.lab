@@ -11,7 +11,7 @@ Checks
    codes, and identical samples to an uninterrupted run; mismatched resume
    settings fail loudly.
 
-Run:  python SAWs/updated/auto/tests/test_umbrella_bond_codes.py
+Run:  python lattice_model/athermal_baseline/scripts/tests/test_umbrella_bond_codes.py
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ import numpy as np
 
 AUTO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(AUTO))
-sys.path.append(str(AUTO.parent / "ISAW Project"))
+sys.path.append(str(AUTO.parents[1] / "single_chain" / "scripts"))  # isaw_pair_stats
 import single_chain_umbrella_sampling as us  # noqa: E402
 from single_chain_wang_landau import (  # noqa: E402
     contact_count, coordination_histogram, count_bends, radius_of_gyration,
@@ -147,9 +147,15 @@ def main() -> int:
         import importlib.util
         import subprocess
         repo = AUTO.parents[2]
-        src = subprocess.run(["git", "-C", str(repo), "show",
-                              "HEAD:SAWs/updated/auto/single_chain_umbrella_sampling.py"],
+        rel = "lattice_model/athermal_baseline/scripts/single_chain_umbrella_sampling.py"
+        src = subprocess.run(["git", "-C", str(repo), "show", f"HEAD:{rel}"],
                              capture_output=True, text=True)
+        if src.returncode != 0 and subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
+                capture_output=True).returncode == 0:
+            # inside a checkout the committed sampler must resolve; a stale path
+            # here would silently disable this regression check
+            raise AssertionError(f"git show HEAD:{rel} failed: {src.stderr.strip()}")
         if src.returncode == 0 and "save_bond_codes" not in src.stdout:
             p = tmp / "umbrella_committed.py"; p.write_text(src.stdout)
             spec = importlib.util.spec_from_file_location("umbrella_committed", p)

@@ -80,12 +80,17 @@ from baseline_grids import (
 )
 from target_support import (
     CONTACT_OFFSETS,
+    _default_target_path,
     flat_level,
     load_target_contact_support,
     restrict_to_window,
     support_report,
     tail_mass_above,
 )
+
+# Legacy RnBaseline{N}.npz grids: lattice_model/athermal_baseline/data/ (REMD targets are
+# resolved by target_support._default_target_path -> guest_data/Bongalonta_REMD/).
+BASELINE_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
 
 Vec = Tuple[int, int, int]
@@ -2211,7 +2216,7 @@ def build_distributions(
 
     legacy_edges = np.array([], dtype=np.float64)
     legacy_source = ""
-    search_dir = Path(__file__).resolve().parent if grid_search_dir is None else grid_search_dir
+    search_dir = BASELINE_DATA_DIR if grid_search_dir is None else grid_search_dir
     if rg_edges is None and n_beads in LEGACY_BASELINE_FILES:
         legacy_edges, width, _ = legacy_rg_grid(int(n_beads), search_dir)
         rg_edges = fixed_rg_edges(int(n_beads), search_dir)
@@ -2765,7 +2770,7 @@ def run_self_test() -> int:
     checks["learning converges on a gapped window"] = gap_learn_ok
 
     skips: List[str] = []
-    auto_dir = Path(__file__).resolve().parent
+    baseline_dir = BASELINE_DATA_DIR
 
     target_expectations = {
         30: (29, 30, 20, 25),
@@ -2773,7 +2778,7 @@ def run_self_test() -> int:
         60: (59, 74, 66, 74),
     }
     target_paths = {
-        n: auto_dir / f"remd_distributions_{n}mer.npz"
+        n: _default_target_path(n)
         for n in target_expectations
     }
     if all(path.exists() for path in target_paths.values()):
@@ -2844,13 +2849,13 @@ def run_self_test() -> int:
     checks["coverage-only tier preserves exact N=6 P(m)"] = tiered_ok
 
     legacy_paths = [
-        auto_dir / LEGACY_BASELINE_FILES[n] for n in (30, 44, 60)
+        baseline_dir / LEGACY_BASELINE_FILES[n] for n in (30, 44, 60)
     ]
     if all(path.exists() for path in legacy_paths):
         subset_ok = True
         for n in (30, 44, 60):
-            legacy, _, _ = legacy_rg_grid(n, auto_dir)
-            emitted = fixed_rg_edges(n, auto_dir)
+            legacy, _, _ = legacy_rg_grid(n, baseline_dir)
+            emitted = fixed_rg_edges(n, baseline_dir)
             matches = np.flatnonzero(np.isclose(emitted, legacy[0], atol=1e-12))
             subset_ok &= bool(matches.size)
             if matches.size:
@@ -3195,9 +3200,7 @@ def resolve_m_max(args: argparse.Namespace) -> None:
 
 def resolve_contact_tiers(args: argparse.Namespace) -> Dict[str, Any]:
     """Resolve target-derived tier boundaries and truncation diagnostics."""
-    default_target = Path(__file__).resolve().with_name(
-        f"remd_distributions_{args.N}mer.npz"
-    )
+    default_target = _default_target_path(args.N)
     target_path = Path(args.target_npz) if args.target_npz else default_target
     explicit_target = args.target_npz is not None
     target = None

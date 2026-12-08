@@ -4,7 +4,7 @@ import numpy as np
 from pathlib import Path
 
 # --- 1) Load the pickle safely (Windows path fix) ---
-pkl_path = Path(r"C:\Users\ibend\data\rg_kde_data_44mer.pkl")  # r-string avoids \U escapes
+pkl_path = Path(__file__).resolve().parents[1] / "data" / "rg_kde_data_44mer.pkl"
 if not pkl_path.exists():
     raise FileNotFoundError(f"File not found: {pkl_path}")
 

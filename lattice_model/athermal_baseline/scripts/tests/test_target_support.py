@@ -8,6 +8,7 @@ import numpy as np
 
 
 AUTO_DIR = Path(__file__).resolve().parents[1]
+TARGET_DIR = AUTO_DIR.parents[2] / "guest_data" / "Bongalonta_REMD"
 if str(AUTO_DIR) not in sys.path:
     sys.path.insert(0, str(AUTO_DIR))
 
@@ -48,7 +49,7 @@ class TargetSupportTests(unittest.TestCase):
         for n_beads, case in CASES.items():
             with self.subTest(n_beads=n_beads):
                 support = load_target_contact_support(
-                    AUTO_DIR / f"remd_distributions_{n_beads}mer.npz",
+                    TARGET_DIR / f"remd_distributions_{n_beads}mer.npz",
                     case["offset"],
                 )
                 report = support_report(support, case["m_max"])
@@ -81,7 +82,7 @@ class TargetSupportTests(unittest.TestCase):
 
     def test_rows_are_normalized(self) -> None:
         support = load_target_contact_support(
-            AUTO_DIR / "remd_distributions_30mer.npz", 29
+            TARGET_DIR / "remd_distributions_30mer.npz", 29
         )
         np.testing.assert_allclose(
             support.P.sum(axis=1), 1.0, rtol=0.0, atol=1e-14
@@ -89,7 +90,7 @@ class TargetSupportTests(unittest.TestCase):
 
     def test_report_marks_geometric_clamping(self) -> None:
         support = load_target_contact_support(
-            AUTO_DIR / "remd_distributions_44mer.npz", 43
+            TARGET_DIR / "remd_distributions_44mer.npz", 43
         )
         report = support_report(support, 50)
         self.assertEqual(report["m_flat_by_threshold"][1e-4], 50)

@@ -13,7 +13,7 @@ vectors with 2 extra entries).
    bootstrap: must run, report local mode "none" and bootstrap names (h, s),
    and recover (h, s).
 
-Run:  python SAWs/updated/auto/tests/test_pairstat_fit_no_local_term.py
+Run:  python lattice_model/single_chain/scripts/tests/test_pairstat_fit_no_local_term.py
 """
 from __future__ import annotations
 

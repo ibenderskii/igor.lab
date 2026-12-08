@@ -26,7 +26,10 @@ import numpy as np
 from target_support import CONTACT_OFFSETS, load_target_contact_support
 
 
-AUTO_DIR = Path(__file__).resolve().parent
+SCRIPT_DIR = Path(__file__).resolve().parent                           # athermal_baseline/scripts
+BASELINE_DATA_DIR = SCRIPT_DIR.parent / "data"                         # RnBaseline{N}.npz
+SINGLE_CHAIN_DIR = SCRIPT_DIR.parents[1] / "single_chain" / "scripts"  # configs, fitter, support analysis
+TARGET_DIR = SCRIPT_DIR.parents[2] / "guest_data" / "Bongalonta_REMD"  # REMD target distributions
 CHAIN_ORDER = (30, 44, 60)
 CHAIN_INFO: Dict[int, Dict[str, Any]] = {
     30: {
@@ -39,9 +42,9 @@ CHAIN_INFO: Dict[int, Dict[str, Any]] = {
         "reference_after": (0.0, 0.0),
     },
     44: {
-        "config": "config2.json",
+        "config": "config44.json",
         "target": "remd_distributions_44mer.npz",
-        "legacy": "RnBaseline.npz",
+        "legacy": "RnBaseline44.npz",
         "m_max": 50,
         "throughput": 38_100.0,
         "reference_before": (0.017307, 0.047380),
@@ -94,7 +97,7 @@ def _run_command(command: Sequence[str], log_path: Path) -> float:
         log.flush()
         completed = subprocess.run(
             list(command),
-            cwd=AUTO_DIR,
+            cwd=SCRIPT_DIR,
             env=environment,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -112,7 +115,7 @@ def _run_command(command: Sequence[str], log_path: Path) -> float:
 def _wl_command(args: argparse.Namespace, n_beads: int, output_dir: Path) -> List[str]:
     return [
         args.python,
-        str(AUTO_DIR / "single_chain_wang_landau.py"),
+        str(SCRIPT_DIR / "single_chain_wang_landau.py"),
         "--N", str(n_beads),
         "--dist_dir", str(output_dir),
         "--n_workers", str(args.n_workers),
@@ -367,7 +370,7 @@ def _support_command(
 ) -> List[str]:
     return [
         args.python,
-        str(AUTO_DIR / "analyze_support_mismatch.py"),
+        str(SINGLE_CHAIN_DIR / "analyze_support_mismatch.py"),
         "--target", str(target),
         "--baseline", str(baseline),
         "--contact-offsets", str(offset),
@@ -390,7 +393,7 @@ def _fit_command(
     baseline_config = config["baselines"][0]
     command = [
         args.python,
-        str(AUTO_DIR / config["fit_script"]),
+        str(SINGLE_CHAIN_DIR / config["fit_script"]),
         "--remd", str(target),
         "--baseline", str(baseline),
         "--contact_offset", str(baseline_config["contact_offset"]),
@@ -683,9 +686,9 @@ def _dry_run(args: argparse.Namespace) -> int:
                 "--wl_max_seconds is the operative limit."
             )
         print(f"  estimated production wall: {production / 3600.0:.2f} h")
-        config = json.loads((AUTO_DIR / info["config"]).read_text())
-        target = AUTO_DIR / info["target"]
-        legacy = AUTO_DIR / info["legacy"]
+        config = json.loads((SINGLE_CHAIN_DIR / info["config"]).read_text())
+        target = TARGET_DIR / info["target"]
+        legacy = BASELINE_DATA_DIR / info["legacy"]
         wl_output = _wl_output_path(args, n_beads, wl_dir)
         for label, baseline in (("legacy", legacy), ("new", wl_output)):
             support = _support_command(
@@ -790,12 +793,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     ) from error
             wl_summary = _validate_wl_output(wl_path)
 
-            legacy_path = AUTO_DIR / info["legacy"]
+            legacy_path = BASELINE_DATA_DIR / info["legacy"]
             cross = _cross_validate(
                 legacy_path, wl_path, chain_dir / "cross_validation",
                 args.min_crossval_samples, args.n_blocks,
             )
-            target_path = AUTO_DIR / info["target"]
+            target_path = TARGET_DIR / info["target"]
             with np.load(legacy_path, allow_pickle=False) as legacy_data:
                 legacy_ceiling = int(np.asarray(legacy_data["c_vals"]).max())
             upper_support = {
@@ -809,7 +812,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "reference_after": info["reference_after"],
             }
 
-            config = json.loads((AUTO_DIR / info["config"]).read_text())
+            config = json.loads((SINGLE_CHAIN_DIR / info["config"]).read_text())
             rg_scale = float(config["baselines"][0]["rg_scale"])
             for label, baseline in (("legacy", legacy_path), ("new", wl_path)):
                 support_dir = chain_dir / "support" / label

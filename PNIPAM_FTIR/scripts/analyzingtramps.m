@@ -3,7 +3,7 @@ close all
 
 
 disp('Starting…');
-base =  "C:\Users\ibend\igor.lab\PNIPAM_FTIR\PNIPAM_300kda_20_1_60_T_Ramps";
+base = string(fullfile(fileparts(mfilename('fullpath')), '..', 'data', 'PNIPAM_300kda_20_1_60_T_Ramps'));
 folders = dir(base);
 folders = folders([folders.isdir]);
 folders = folders(~ismember({folders.name},{'.','..'}));
@@ -14,7 +14,6 @@ temps = 20:60;
 Tms =  zeros(numel(folders),1);
 
 concs = nan(numel(folders),1);
-addpath("C:\Users\ibend\igor.lab");
 
 for k = 1:numel(folders)
     fpath = fullfile(base, folders(k).name);

@@ -445,7 +445,7 @@ def test_a_saturating_target_is_not_reproducible_by_the_linear_model():
 # ---------------------------------------------------------------------------
 # 8. The fitter, FIT_TO_DAT and the sampler declare one model contract
 # ---------------------------------------------------------------------------
-# A single fitter remains (../auto/fit_lattice_contact_model_parallel.py), so
+# A single fitter remains (../../single_chain/scripts/fit_lattice_contact_model_parallel.py), so
 # byte identity between copies no longer applies; the contract it shares with
 # FIT_TO_DAT and remd_uniform_chain_2_new is what must not drift.
 

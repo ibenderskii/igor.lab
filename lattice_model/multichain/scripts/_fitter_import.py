@@ -1,9 +1,10 @@
 """Shared test helper: load the single-chain fitter by explicit file path.
 
-The fitter lives in ``../auto/fit_lattice_contact_model_parallel.py``.  ``auto/``
+The fitter lives in ``../../single_chain/scripts/fit_lattice_contact_model_parallel.py``.
+``single_chain/scripts/``
 also holds same-named copies of modules in this folder (e.g.
 ``remd_uniform_chain_2_new.py``), so it is never put on ``sys.path``; the fitter
-is loaded from its file instead and the Aggregation Project copies are checked
+is loaded from its file instead and the multichain/scripts copies are checked
 to still be the ones imported.
 """
 import importlib.util
@@ -12,7 +13,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FITTER = os.path.normpath(os.path.join(
-    HERE, os.pardir, "auto", "fit_lattice_contact_model_parallel.py"))
+    HERE, os.pardir, os.pardir, "single_chain", "scripts", "fit_lattice_contact_model_parallel.py"))
 MODULE_NAME = "fit_lattice_contact_model_parallel"
 
 
@@ -28,5 +29,5 @@ def load_fitter():
     if os.path.dirname(os.path.abspath(remd.__file__)) != HERE:
         raise ImportError(
             f"remd_uniform_chain_2_new resolved to {remd.__file__}, not the "
-            f"Aggregation Project copy in {HERE}")
+            f"multichain/scripts copy in {HERE}")
     return module

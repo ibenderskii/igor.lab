@@ -23,6 +23,9 @@ These files use the same schema as `remd_distributions_<N>mer.npz` (`temps`, `ct
 
 The npz files are binary and are not committed. To regenerate them:
 
-    python make_yagasaki_targets.py /path/to/Yagasaki_Distributions_for_Igor .
+    python make_yagasaki_targets.py /path/to/Yagasaki_Distributions_for_Igor ../../data/targets_yagasaki
+
+(run from this folder; the source package is `guest_data/Yagasaki/Yagasaki_Distributions_for_Igor.zip`,
+unzip it somewhere outside the repo first).
 
 `targets_manifest.json` records the means of every generated file so a regenerated set can be checked.

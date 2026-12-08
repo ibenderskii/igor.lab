@@ -20,7 +20,7 @@ from typing import Any, Dict, Iterable, Optional, Sequence
 import numpy as np
 
 
-# Sourced from config30.json, config2.json, and config60.json, respectively.
+# Sourced from config30.json, config44.json, and config60.json (single_chain/scripts).
 CONTACT_OFFSETS = {30: 29, 44: 43, 60: 59}
 REPORT_THRESHOLDS = (1e-2, 1e-3, 1e-4, 1e-5)
 
@@ -169,9 +169,9 @@ def support_report(
 
 
 def _default_target_path(n_beads: int) -> Path:
-    return Path(__file__).resolve().with_name(
-        f"remd_distributions_{n_beads}mer.npz"
-    )
+    """Bongalonta REMD target for N beads: <repo>/guest_data/Bongalonta_REMD/."""
+    return (Path(__file__).resolve().parents[3] / "guest_data" / "Bongalonta_REMD"
+            / f"remd_distributions_{n_beads}mer.npz")
 
 
 def _default_m_max(n_beads: int) -> int:

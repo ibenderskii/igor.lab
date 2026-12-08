@@ -7,7 +7,7 @@ if nargin < 2
     temps = 20:1:60;    
 end
 %% D2O baseline subtraction
-pathb="C:\Users\ibend\igor.lab\PNIPAM_FTIR\d2o base";
+pathb = string(fullfile(fileparts(mfilename('fullpath')), '..', 'data', 'd2o base'));
 cd(pathb)
 filesb = dir(fullfile(pathb, '*.dpt'));
 if isempty(filesb)
@@ -147,8 +147,7 @@ hold off;
 title('weighted temp cols 1-3(PCA) transition curves ');
 
 % --------- fitting-----------------------------
-addpath('C:\Users\ibenderskii\Documents\MATLAB\'); 
-addpath("C:\Users\ibend\igor.lab");  
+addpath('C:\Users\ibenderskii\Documents\MATLAB\');  % TODO(Igor): external functions?
 % guess parameters
 H  = 4e5;
 R  = 8.3144;

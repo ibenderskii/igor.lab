@@ -1589,7 +1589,7 @@ def analyse_samples(
             args.no_joint,
             n_beads=args.N,
             m_cover=args.m_max,
-            grid_search_dir=Path(__file__).resolve().parent,
+            grid_search_dir=Path(__file__).resolve().parents[1] / "data",
             coordination_histograms=coordination,
         )
     wham_histogram_error = float(

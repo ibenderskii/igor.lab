@@ -9,6 +9,7 @@ import numpy as np
 
 
 AUTO_DIR = Path(__file__).resolve().parents[1]
+BASELINE_DATA_DIR = AUTO_DIR.parent / "data"
 if str(AUTO_DIR) not in sys.path:
     sys.path.insert(0, str(AUTO_DIR))
 
@@ -38,8 +39,8 @@ class BaselineGridTests(unittest.TestCase):
                     math.sqrt((n_beads * n_beads - 1.0) / 12.0),
                     places=15,
                 )
-                legacy, _, _ = legacy_rg_grid(n_beads, AUTO_DIR)
-                emitted = fixed_rg_edges(n_beads, AUTO_DIR)
+                legacy, _, _ = legacy_rg_grid(n_beads, BASELINE_DATA_DIR)
+                emitted = fixed_rg_edges(n_beads, BASELINE_DATA_DIR)
                 start = np.flatnonzero(np.isclose(emitted, legacy[0], atol=1e-12))[0]
                 np.testing.assert_allclose(
                     emitted[start:start + legacy.size],
@@ -75,7 +76,7 @@ class BaselineGridTests(unittest.TestCase):
             False,
             n_beads=44,
             m_cover=4,
-            grid_search_dir=AUTO_DIR,
+            grid_search_dir=BASELINE_DATA_DIR,
         )
         np.testing.assert_array_equal(built["c_vals"], np.arange(5))
         np.testing.assert_array_equal(built["c_edges"], np.arange(-0.5, 5.5))

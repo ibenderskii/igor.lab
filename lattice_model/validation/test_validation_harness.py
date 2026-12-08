@@ -1,6 +1,6 @@
 """Self-tests for the validation harness: it must detect planted differences.
 
-Run:  python -m pytest SAWs/updated/validation -q      (or: python test_validation_harness.py)
+Run:  python -m pytest lattice_model/validation -q      (or: python test_validation_harness.py)
 """
 from __future__ import annotations
 
@@ -150,7 +150,7 @@ class MakeInputsTests(unittest.TestCase):
 class LockstepTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        sys.path.insert(0, str(HERE.parent / "auto"))
+        sys.path.insert(0, str(HERE.parent / "single_chain" / "scripts"))
         import remd_uniform_chain_2_new as R  # noqa: E402
         cls.R = R
         cls.args = ("hs", [415.59484, 1.582392], 320.0, 80.0)
